@@ -38,7 +38,7 @@ jobs:
         run: ruff check spotify_bot.py state_store.py tests
 
       - name: Run unit tests
-        run: pytest -q
+        run: python -m pytest -q
 
       - name: Build Docker image & verify tzdata + non-root user
         run: |

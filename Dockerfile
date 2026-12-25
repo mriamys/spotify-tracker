@@ -18,7 +18,7 @@ RUN pip install --no-cache-dir -r requirements.txt
 
 COPY spotify_bot.py state_store.py ./
 
-RUN groupadd --gid "${APP_GID}" app \
+RUN groupadd -f --gid "${APP_GID}" app \
     && useradd --uid "${APP_UID}" --gid "${APP_GID}" --create-home --shell /usr/sbin/nologin app \
     && mkdir -p /app/data \
     && chown -R app:app /app
