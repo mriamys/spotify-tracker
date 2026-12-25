@@ -1,21 +1,34 @@
 services:
   spotify-tracker:
-    build: .
+    build:
+      context: .
+      args:
+        APP_UID: ${APP_UID:-1000}
+        APP_GID: ${APP_GID:-1000}
+    image: spotify-tracker:latest
     container_name: spotify-tracker
+    init: true
     restart: unless-stopped
+    stop_grace_period: 30s
     env_file: .env
     environment:
       - PYTHONUNBUFFERED=1
       - TZ=Europe/Kyiv
+      - DATA_DIR=/app/data
+      - STATE_DB=/app/data/state.db
+      - STATE_FILE=/app/data/bot_state.json
+      - SPOTIFY_CACHE_PATH=/app/data/.cache
+      - HEALTH_FILE=/app/data/health.json
     volumes:
-      - .:/app
+      - ./data:/app/data
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "3"
     deploy:
       resources:
+        limits:
+          memory: 256M
         reservations:
-          memory: 15M
-    networks:
-      - bots-net
-
-networks:
-  bots-net:
-    external: true
+          memory: 64M

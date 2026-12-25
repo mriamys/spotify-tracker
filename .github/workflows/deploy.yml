@@ -1,23 +1,133 @@
-name: Deploy Spotify Tracker
+name: CI & Deploy Spotify Tracker
 
 on:
   push:
     branches:
       - main
+  pull_request:
+    branches:
+      - main
   workflow_dispatch:
 
+permissions:
+  contents: read
+
+concurrency:
+  group: deploy-spotify-tracker
+  cancel-in-progress: false
+
 jobs:
-  deploy:
+  ci:
+    name: Lint, Unit Tests & Docker Build
     runs-on: ubuntu-latest
+    timeout-minutes: 10
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python 3.11
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+
+      - name: Install dependencies
+        run: pip install --no-cache-dir -r requirements.txt -r requirements-dev.txt
+
+      - name: Run Ruff lint
+        run: ruff check spotify_bot.py state_store.py tests
+
+      - name: Run unit tests
+        run: pytest -q
+
+      - name: Build Docker image & verify tzdata + non-root user
+        run: |
+          docker build --no-cache -t spotify-tracker:ci .
+          docker run --rm -e TZ=Europe/Kyiv spotify-tracker:ci python -c "import os, time; assert os.getuid() != 0, 'Must not run as root'; assert time.tzname[0] in ('EET', 'EEST'), f'Unexpected tzname: {time.tzname}'"
+
+  deploy:
+    name: Deploy to VPS via SSH
+    needs: ci
+    if: github.event_name != 'pull_request'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
 
     steps:
       - name: Deploy to VPS via SSH
-        uses: appleboy/ssh-action@v1.0.3
+        uses: appleboy/ssh-action@029f5b4aeeeb58fdfe1410a5d17f967dacf36262 # v1.0.3
         with:
           host: ${{ secrets.SSH_HOST }}
           username: ${{ secrets.SSH_USER }}
           key: ${{ secrets.SSH_KEY }}
+          script_stop: true
           script: |
-            cd /home/ubuntu/projects/spotify-tracker
-            git pull origin main
-            docker compose up -d --build
+            set -euo pipefail
+            DEPLOY_DIR="${{ vars.DEPLOY_PATH || '/home/ubuntu/projects/spotify-tracker' }}"
+            cd "$DEPLOY_DIR"
+
+            PREV_SHA="$(git rev-parse HEAD)"
+            docker tag spotify-tracker:latest spotify-tracker:rollback 2>/dev/null || true
+
+            git fetch origin main
+            git checkout main
+            git pull --ff-only origin main
+
+            # Ensure dedicated ./data volume exists and copy legacy root state/cache safely
+            # (legacy originals are removed only AFTER post-deploy health verification passes)
+            mkdir -p data
+            COPIED_LEGACY_STATE=0
+            COPIED_LEGACY_CACHE=0
+            if [ -f bot_state.json ] && [ ! -f data/bot_state.json ] && [ ! -f data/state.db ]; then
+              cp bot_state.json data/bot_state.json
+              COPIED_LEGACY_STATE=1
+            fi
+            if [ -f .cache ] && [ ! -f data/.cache ]; then
+              cp .cache data/.cache
+              chmod 600 data/.cache
+              COPIED_LEGACY_CACHE=1
+            fi
+
+            if [ "$(id -u)" -eq 0 ]; then
+              chown -R 1000:1000 data
+              export APP_UID=1000
+              export APP_GID=1000
+            else
+              export APP_UID="$(id -u)"
+              export APP_GID="$(id -g)"
+            fi
+
+            rollback() {
+              echo "Deploy verification failed — rolling back to $PREV_SHA"
+              docker compose logs --tail=80 || true
+              git reset --hard "$PREV_SHA"
+              if docker image inspect spotify-tracker:rollback >/dev/null 2>&1; then
+                docker tag spotify-tracker:rollback spotify-tracker:latest
+                docker compose up -d --no-build
+              else
+                docker compose up -d --build
+              fi
+              exit 1
+            }
+
+            docker compose build || rollback
+            docker compose up -d || rollback
+
+            # Verify container stays running (not crash-looping) for 20s
+            for _ in $(seq 1 10); do
+              sleep 2
+              STATE="$(docker inspect --format '{{.State.Status}}|{{.RestartCount}}' spotify-tracker 2>/dev/null || echo 'missing|99')"
+              STATUS="${STATE%%|*}"
+              RESTARTS="${STATE##*|}"
+              if [ "$STATUS" != "running" ] || [ "$RESTARTS" != "0" ]; then
+                echo "Unhealthy container state: $STATE"
+                rollback
+              fi
+            done
+
+            if [ "$COPIED_LEGACY_STATE" -eq 1 ]; then
+              rm -f bot_state.json
+            fi
+            if [ "$COPIED_LEGACY_CACHE" -eq 1 ]; then
+              rm -f .cache
+            fi
+            echo "Deploy succeeded at $(git rev-parse --short HEAD)"
