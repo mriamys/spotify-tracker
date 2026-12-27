@@ -1555,6 +1555,13 @@ def run_daily_safe_scan(
             return outcome
 
         artists_total = len(artists)
+        active_store.sync_artist_names(
+            [
+                (str(a["id"]), str(a.get("name") or ""))
+                for a in artists
+                if isinstance(a, dict) and a.get("id")
+            ]
+        )
         existing_map = active_store.get_all_artists()
         initial_global_mode = not active_store.get_bool_meta("initial_scan_done", False)
         interval_sec = config.scan_interval_hours * 3600.0

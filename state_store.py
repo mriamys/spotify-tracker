@@ -196,6 +196,18 @@ class StateStore:
         rows = self.conn.execute("SELECT * FROM artists").fetchall()
         return {row["artist_id"]: self._row_to_artist(row) for row in rows}
 
+    def sync_artist_names(self, pairs: list[tuple[str, str]]) -> int:
+        """Update artist_name for already-tracked artists in a single transaction (0 API calls)."""
+        cleaned = [(name.strip(), aid) for aid, name in pairs if aid and name and name.strip()]
+        if not cleaned:
+            return 0
+        with self.conn:
+            cursor = self.conn.executemany(
+                "UPDATE artists SET artist_name = ? WHERE artist_id = ? AND artist_name != ?",
+                [(name, aid, name) for name, aid in cleaned],
+            )
+        return cursor.rowcount if cursor.rowcount is not None and cursor.rowcount >= 0 else 0
+
     def upsert_artist(
         self,
         artist_id: str,
