@@ -13,17 +13,18 @@ import signal
 import sys
 import threading
 import time
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import date, datetime, timedelta, timezone
 from enum import Enum
 from pathlib import Path
 from typing import Any, Callable, Mapping
 
 import requests
+from requests.adapters import HTTPAdapter
 import schedule
 import spotipy
 from dotenv import load_dotenv
-from spotipy.oauth2 import SpotifyOAuth, SpotifyOauthError
+from spotipy.oauth2 import SpotifyClientCredentials, SpotifyOAuth, SpotifyOauthError
 
 from state_store import ArtistRecord, StateStore, write_health_atomic
 
@@ -55,6 +56,26 @@ class AuthError(RuntimeError):
     """Raised when Spotify OAuth token is missing, expired, or revoked."""
 
 
+class ReaderCallError(Exception):
+    """Wraps an exception raised by a catalog reader slot so error attribution is unambiguous."""
+
+    def __init__(self, slot_id: str, label: str, is_primary: bool, original: Exception) -> None:
+        super().__init__(str(original))
+        self.slot_id = slot_id
+        self.label = label
+        self.is_primary = is_primary
+        self.original = original
+
+
+class AllReadersUnavailableError(RuntimeError):
+    """Raised when no catalog reader slots are available (either rate-limited or disabled)."""
+
+    def __init__(self, *, earliest_unblock_ts: float | None, reason: str) -> None:
+        super().__init__(reason)
+        self.earliest_unblock_ts = earliest_unblock_ts
+        self.reason = reason
+
+
 class RateLimitAction(str, Enum):
     RETRY = "RETRY"
     STOP = "STOP"
@@ -65,14 +86,14 @@ class RateLimitAction(str, Enum):
 @dataclass(frozen=True)
 class Config:
     client_id: str
-    client_secret: str
-    redirect_uri: str
-    playlist_id: str
-    data_dir: Path
-    state_db: Path
-    legacy_state_json: Path
-    cache_path: Path
-    health_file: Path
+    client_secret: str = field(repr=False)
+    redirect_uri: str = ""
+    playlist_id: str = ""
+    data_dir: Path = Path(".")
+    state_db: Path = Path("state.db")
+    legacy_state_json: Path = Path("bot_state.json")
+    cache_path: Path = Path(".cache")
+    health_file: Path = Path("health.json")
     run_time: str = "04:15"
     safe_delay: float = 5.0
     request_delay: float = 0.5
@@ -80,16 +101,21 @@ class Config:
     max_scan_duration_sec: int = 14400
     max_retry_after_sec: int = 3600
     max_rate_limits_per_run: int = 30
+    max_artist_429_retries: int = 5
     max_consecutive_errors: int = 10
     spotify_market: str | None = "UA"
     monitor_limit_per_type: int = 10
     new_artist_policy: str = "all"
     appears_on_interval_days: int = 1
     playlist_warn_threshold: int = 9000
-    telegram_bot_token: str | None = None
+    telegram_bot_token: str | None = field(default=None, repr=False)
     telegram_chat_id: str | None = None
-    alert_webhook_url: str | None = None
+    alert_webhook_url: str | None = field(default=None, repr=False)
     log_level: str = "INFO"
+    reader_apps: tuple[tuple[str, str], ...] = field(default=(), repr=False)
+    dashboard_enabled: bool = True
+    dashboard_host: str = "0.0.0.0"
+    dashboard_port: int = 8096
 
 
 def _clean_env_value(raw: str | None) -> str:
@@ -130,6 +156,47 @@ def _validate_new_artist_policy(policy: str) -> str:
     raise ValueError(
         f"Invalid NEW_ARTIST_POLICY '{policy}': expected 'all', 'baseline', 'latest', or 'days:<N>'."
     )
+
+
+def _parse_reader_apps(
+    raw: str | None, *, primary_client_id: str
+) -> tuple[tuple[str, str], ...]:
+    cleaned = _clean_env_value(raw)
+    if not cleaned:
+        return ()
+    seen_ids: set[str] = {primary_client_id}
+    parsed: list[tuple[str, str]] = []
+    for entry in cleaned.split(","):
+        item = entry.strip()
+        if not item:
+            continue
+        if ":" not in item:
+            raise ValueError(
+                "Invalid SPOTIFY_READER_APPS entry: expected 'client_id:client_secret' pairs."
+            )
+        cid, csec = item.split(":", 1)
+        cid = cid.strip()
+        csec = csec.strip()
+        if not cid or not csec or _is_placeholder(cid) or _is_placeholder(csec):
+            raise ValueError(
+                "Invalid SPOTIFY_READER_APPS entry: both client_id and client_secret must be non-empty."
+            )
+        if cid in seen_ids:
+            continue
+        seen_ids.add(cid)
+        parsed.append((cid, csec))
+    return tuple(parsed)
+
+
+def _parse_bool(raw: str | None, default: bool) -> bool:
+    cleaned = _clean_env_value(raw).lower()
+    if not cleaned:
+        return default
+    if cleaned in {"1", "true", "yes", "on"}:
+        return True
+    if cleaned in {"0", "false", "no", "off"}:
+        return False
+    raise ValueError(f"Invalid boolean value '{raw}': expected true/false.")
 
 
 def load_config(env: Mapping[str, str] | None = None) -> Config:
@@ -203,6 +270,14 @@ def load_config(env: Mapping[str, str] | None = None) -> Config:
     tg_chat = _clean_env_value(source.get("TELEGRAM_CHAT_ID")) or None
     webhook_url = _clean_env_value(source.get("ALERT_WEBHOOK_URL")) or None
     log_level = (_clean_env_value(source.get("LOG_LEVEL")) or "INFO").upper()
+    reader_apps = _parse_reader_apps(
+        source.get("SPOTIFY_READER_APPS"), primary_client_id=values["SPOTIPY_CLIENT_ID"]
+    )
+    dashboard_enabled = _parse_bool(source.get("DASHBOARD_ENABLED"), True)
+    dashboard_host = _clean_env_value(source.get("DASHBOARD_HOST")) or "0.0.0.0"
+    dashboard_port = _parse_int("DASHBOARD_PORT", 8096, 1)
+    if dashboard_port > 65535:
+        raise ValueError(f"DASHBOARD_PORT must be <= 65535, got {dashboard_port}")
 
     return Config(
         client_id=values["SPOTIPY_CLIENT_ID"],
@@ -221,6 +296,7 @@ def load_config(env: Mapping[str, str] | None = None) -> Config:
         max_scan_duration_sec=_parse_int("MAX_SCAN_DURATION_SEC", 14400, 60),
         max_retry_after_sec=_parse_int("MAX_RETRY_AFTER_SEC", 3600, 60),
         max_rate_limits_per_run=_parse_int("MAX_RATE_LIMITS_PER_RUN", 30, 1),
+        max_artist_429_retries=_parse_int("MAX_ARTIST_429_RETRIES", 5, 1),
         max_consecutive_errors=_parse_int("MAX_CONSECUTIVE_ERRORS", 10, 1),
         spotify_market=spotify_market,
         monitor_limit_per_type=_parse_int("MONITOR_LIMIT_PER_TYPE", 10, 1),
@@ -231,6 +307,10 @@ def load_config(env: Mapping[str, str] | None = None) -> Config:
         telegram_chat_id=tg_chat,
         alert_webhook_url=webhook_url,
         log_level=log_level,
+        reader_apps=reader_apps,
+        dashboard_enabled=dashboard_enabled,
+        dashboard_host=dashboard_host,
+        dashboard_port=dashboard_port,
     )
 
 
@@ -455,8 +535,31 @@ def send_alert(config: Config, severity: str, title: str, message: str) -> None:
 # ==================== SPOTIFY CLIENT & API WRAPPERS ====================
 
 
+def _create_raw_session() -> requests.Session:
+    """
+    Create a requests.Session with urllib3 retries completely disabled.
+
+    In spotipy==2.25.2, passing `retries=0, status_forcelist=()` falls back to
+    `default_retry_codes = (429, 500, 502, 503, 504)` because `()` is falsy, causing
+    urllib3 to raise MaxRetryError and strip `Retry-After` and the JSON error body.
+    Passing an explicit requests.Session bypasses Spotipy's `_build_session()` so
+    `SpotifyException` always preserves `headers` and `reason` (e.g. `QUOTA_EXCEEDED`).
+    """
+    session = requests.Session()
+    adapter = HTTPAdapter(max_retries=0)
+    session.mount("https://", adapter)
+    session.mount("http://", adapter)
+    return session
+
+
+def _mask_client_id(client_id: str) -> str:
+    if len(client_id) <= 8:
+        return client_id
+    return f"{client_id[:4]}...{client_id[-4:]}"
+
+
 def create_spotify_client(config: Config) -> spotipy.Spotify:
-    """Create Spotipy client with internal retries disabled so we control rate-limit behavior."""
+    """Create primary OAuth Spotipy client with raw session preserving 429 headers/body."""
     config.cache_path.parent.mkdir(parents=True, exist_ok=True)
     auth_manager = SpotifyOAuth(
         client_id=config.client_id,
@@ -470,10 +573,157 @@ def create_spotify_client(config: Config) -> spotipy.Spotify:
     )
     return spotipy.Spotify(
         auth_manager=auth_manager,
+        requests_session=_create_raw_session(),
         retries=0,
         status_retries=0,
         requests_timeout=30,
     )
+
+
+def create_reader_client(client_id: str, client_secret: str) -> spotipy.Spotify:
+    """Create read-only Client Credentials Spotipy client using in-memory token cache."""
+    auth_manager = SpotifyClientCredentials(
+        client_id=client_id,
+        client_secret=client_secret,
+        cache_handler=spotipy.cache_handler.MemoryCacheHandler(),
+    )
+    return spotipy.Spotify(
+        auth_manager=auth_manager,
+        requests_session=_create_raw_session(),
+        retries=0,
+        status_retries=0,
+        requests_timeout=30,
+    )
+
+
+@dataclass
+class ReaderSlot:
+    slot_id: str
+    label: str
+    client: spotipy.Spotify
+    is_primary: bool
+    disabled_reason: str | None = None
+
+
+class CatalogReaderPool:
+    """
+    Manages one or more Spotify clients for public catalog reads (`artist_albums`,
+    `album_tracks`), persisting per-slot rate-limit cooldowns in SQLite metadata.
+
+    Client Credentials readers are prioritized ahead of the primary OAuth client to
+    preserve the primary account's quota for user-scoped endpoints (`me/following`,
+    `playlists/{id}/items`).
+    """
+
+    def __init__(self, slots: list[ReaderSlot]) -> None:
+        self.slots = slots
+        self._warned_from_token = False
+
+    @classmethod
+    def from_config(
+        cls, primary_sp: spotipy.Spotify, config: Config
+    ) -> CatalogReaderPool:
+        slots: list[ReaderSlot] = []
+        for idx, (cid, csec) in enumerate(config.reader_apps, start=1):
+            slots.append(
+                ReaderSlot(
+                    slot_id=f"reader_{cid[:8]}",
+                    label=f"reader-{idx} ({_mask_client_id(cid)})",
+                    client=create_reader_client(cid, csec),
+                    is_primary=False,
+                )
+            )
+        slots.append(
+            ReaderSlot(
+                slot_id="primary",
+                label=f"primary ({_mask_client_id(config.client_id)})",
+                client=primary_sp,
+                is_primary=True,
+            )
+        )
+        return cls(slots)
+
+    @staticmethod
+    def meta_key(slot_id: str) -> str:
+        return f"reader_blocked_until:{slot_id}"
+
+    def get_blocked_until(self, store: StateStore, slot_id: str) -> float:
+        return store.get_float_meta(self.meta_key(slot_id), 0.0)
+
+    def mark_blocked(
+        self,
+        store: StateStore,
+        slot_id: str,
+        *,
+        retry_after_sec: int,
+        reason: str,
+        now_ts: float,
+    ) -> float:
+        cooldown_until = now_ts + max(retry_after_sec, 60)
+        store.set_meta(self.meta_key(slot_id), str(cooldown_until))
+        logger.warning(
+            "reader_blocked slot=%s reason=%s retry_after_sec=%d",
+            slot_id,
+            reason,
+            retry_after_sec,
+        )
+        return cooldown_until
+
+    def disable_slot(self, slot_id: str, reason: str) -> None:
+        for slot in self.slots:
+            if slot.slot_id == slot_id:
+                slot.disabled_reason = reason
+                logger.warning("reader_disabled slot=%s reason=%s", slot.label, reason)
+                return
+
+    def get_active_slot(self, store: StateStore, now_ts: float) -> ReaderSlot:
+        cooldowns: list[float] = []
+        for slot in self.slots:
+            if slot.disabled_reason is not None:
+                continue
+            blocked_until = self.get_blocked_until(store, slot.slot_id)
+            if now_ts >= blocked_until:
+                return slot
+            cooldowns.append(blocked_until)
+
+        if cooldowns:
+            raise AllReadersUnavailableError(
+                earliest_unblock_ts=min(cooldowns),
+                reason="All catalog readers are currently in rate-limit cooldown",
+            )
+        raise AllReadersUnavailableError(
+            earliest_unblock_ts=None,
+            reason="All catalog readers are disabled due to auth/403 errors",
+        )
+
+    def effective_market(self, slot: ReaderSlot, configured_market: str | None) -> str | None:
+        if (
+            not slot.is_primary
+            and configured_market
+            and configured_market.strip().lower() == "from_token"
+        ):
+            if not self._warned_from_token:
+                logger.warning(
+                    "reader_market_from_token_ignored slot=%s fallback=None",
+                    slot.label,
+                )
+                self._warned_from_token = True
+            return None
+        return configured_market
+
+    def call_read(
+        self,
+        store: StateStore,
+        now_ts: float,
+        configured_market: str | None,
+        fn: Callable[[spotipy.Spotify, str | None], Any],
+    ) -> Any:
+        slot = self.get_active_slot(store, now_ts)
+        market = self.effective_market(slot, configured_market)
+        try:
+            return fn(slot.client, market)
+        except Exception as exc:
+            raise ReaderCallError(slot.slot_id, slot.label, slot.is_primary, exc) from exc
 
 
 def ensure_authenticated(sp: spotipy.Spotify, config: Config) -> None:
@@ -509,6 +759,17 @@ def ensure_authenticated(sp: spotipy.Spotify, config: Config) -> None:
         raise AuthError(f"OAuth token refresh failed: {exc}") from exc
 
 
+def is_quota_exceeded(exc: Exception) -> bool:
+    """Return True if a Spotify 429 exception indicates Personal Tier QUOTA_EXCEEDED."""
+    reason = getattr(exc, "reason", None)
+    if isinstance(reason, str) and reason.strip().upper() == "QUOTA_EXCEEDED":
+        return True
+    msg = getattr(exc, "msg", None)
+    if isinstance(msg, str) and "QUOTA_EXCEEDED" in msg.upper():
+        return True
+    return "QUOTA_EXCEEDED" in str(exc).upper()
+
+
 def handle_rate_limit(
     exc: Exception,
     *,
@@ -518,16 +779,24 @@ def handle_rate_limit(
     heartbeat_fn: Callable[[], None] | None = None,
     now_ts: float | None = None,
 ) -> tuple[RateLimitAction, int]:
-    """Handle Spotify HTTP 429 rate-limit exceptions."""
+    """Handle Spotify HTTP 429 rate-limit and Personal Tier QUOTA_EXCEEDED exceptions."""
     if getattr(exc, "http_status", None) != 429:
         return RateLimitAction.NOT_RATE_LIMIT, 0
 
+    quota_hit = is_quota_exceeded(exc)
     retry_after = parse_retry_after(
         getattr(exc, "headers", None),
-        default=60,
+        default=86400 if quota_hit else 60,
         buffer_sec=5,
         now_ts=now_ts,
     )
+    if quota_hit:
+        logger.warning(
+            "rate_limit_quota_exceeded retry_after_sec=%d",
+            retry_after,
+        )
+        return RateLimitAction.STOP, retry_after
+
     if retry_after > max_retry_after_sec:
         logger.warning(
             "rate_limit_hard_stop retry_after_sec=%d max_allowed=%d",
@@ -723,6 +992,7 @@ def add_tracks_to_playlist(
     request_delay: float = 0.0,
     shutdown_event: threading.Event | None = None,
     wait_fn: Callable[[float], Any] | None = None,
+    track_names: Mapping[str, str] | None = None,
 ) -> int:
     """
     Append only unseen tracks to the Spotify playlist in chunks of 50, committing each
@@ -748,6 +1018,7 @@ def add_tracks_to_playlist(
             release_id=release_id,
             artist_id=artist_id,
             added_at=now_fn(),
+            track_names=track_names,
         )
         added_total += len(chunk)
 
@@ -769,9 +1040,14 @@ def _process_single_artist(
     shutdown_event: threading.Event | None,
     wait_fn: Callable[[float], Any] | None,
     heartbeat_fn: Callable[[], None] | None = None,
+    reader_pool: CatalogReaderPool | None = None,
 ) -> tuple[int, int, bool]:
     """
     Scan one artist and add eligible tracks.
+
+    Catalog reads (`get_artist_releases`, `get_all_album_tracks`) execute through
+    `reader_pool` when provided, while playlist writes (`add_tracks_to_playlist`)
+    always use the primary OAuth client `sp`.
 
     Returns (new_releases_added, tracks_added, interrupted_by_shutdown).
     """
@@ -779,6 +1055,11 @@ def _process_single_artist(
     artist_name = str(artist.get("name") or "")
     now_ts = now_fn()
     today_iso = datetime.fromtimestamp(now_ts).date().isoformat()
+
+    def _run_catalog_read(fn: Callable[[spotipy.Spotify, str | None], Any]) -> Any:
+        if reader_pool is not None:
+            return reader_pool.call_read(store, now_fn(), config.spotify_market, fn)
+        return fn(sp, config.spotify_market)
 
     is_unseeded = existing is None or not existing.is_fully_seeded
     policy = config.new_artist_policy
@@ -821,15 +1102,17 @@ def _process_single_artist(
             first_seen_at=now_ts,
         )
 
-    releases = get_artist_releases(
-        sp,
-        artist_id,
-        groups=groups,
-        limit_per_type=limit_per_type,
-        market=config.spotify_market,
-        request_delay=config.request_delay,
-        shutdown_event=shutdown_event,
-        wait_fn=wait_fn,
+    releases = _run_catalog_read(
+        lambda reader_sp, effective_market: get_artist_releases(
+            reader_sp,
+            artist_id,
+            groups=groups,
+            limit_per_type=limit_per_type,
+            market=effective_market,
+            request_delay=config.request_delay,
+            shutdown_event=shutdown_event,
+            wait_fn=wait_fn,
+        )
     )
     if shutdown_event and shutdown_event.is_set():
         return 0, 0, True
@@ -859,6 +1142,7 @@ def _process_single_artist(
             if shutdown_event and shutdown_event.is_set():
                 return new_releases_added, tracks_added, True
             rel_id = release["id"]
+            rel_name = str(release.get("name") or "")
             precision = str(release.get("release_date_precision") or "day")
             if store.is_release_seen(rel_id, artist_id):
                 continue
@@ -871,20 +1155,28 @@ def _process_single_artist(
                     precision=precision,
                     status="skipped_compilation",
                     processed_at=now_fn(),
+                    release_name=rel_name,
                 )
                 continue
             if not added_one:
-                tracks = get_all_album_tracks(
-                    sp,
-                    rel_id,
-                    market=config.spotify_market,
-                    request_delay=config.request_delay,
-                    shutdown_event=shutdown_event,
-                    wait_fn=wait_fn,
+                tracks = _run_catalog_read(
+                    lambda reader_sp, effective_market, _rid=rel_id: get_all_album_tracks(
+                        reader_sp,
+                        _rid,
+                        market=effective_market,
+                        request_delay=config.request_delay,
+                        shutdown_event=shutdown_event,
+                        wait_fn=wait_fn,
+                    )
                 )
                 if shutdown_event and shutdown_event.is_set():
                     return new_releases_added, tracks_added, True
                 uris = select_release_track_uris(source_group, release, tracks, artist_id)
+                track_names = {
+                    str(t.get("uri") or ""): str(t.get("name") or "")
+                    for t in tracks
+                    if isinstance(t, dict) and t.get("uri")
+                }
                 if uris:
                     added = add_tracks_to_playlist(
                         sp,
@@ -897,6 +1189,7 @@ def _process_single_artist(
                         request_delay=config.request_delay,
                         shutdown_event=shutdown_event,
                         wait_fn=wait_fn,
+                        track_names=track_names,
                     )
                     if shutdown_event and shutdown_event.is_set():
                         return new_releases_added, tracks_added, True
@@ -912,6 +1205,7 @@ def _process_single_artist(
                         precision=precision,
                         status="seeded_latest",
                         processed_at=now_fn(),
+                        release_name=rel_name,
                     )
                     continue
             store.mark_release_seen(
@@ -922,6 +1216,7 @@ def _process_single_artist(
                 precision=precision,
                 status="baseline",
                 processed_at=now_fn(),
+                release_name=rel_name,
             )
     else:
         days_cutoff: str | None = None
@@ -940,6 +1235,7 @@ def _process_single_artist(
                 return new_releases_added, tracks_added, True
 
             rel_id = release["id"]
+            rel_name = str(release.get("name") or "")
             precision = str(release.get("release_date_precision") or "day")
             if store.is_release_seen(rel_id, artist_id):
                 continue
@@ -953,6 +1249,7 @@ def _process_single_artist(
                     precision=precision,
                     status="skipped_compilation",
                     processed_at=now_fn(),
+                    release_name=rel_name,
                 )
                 continue
 
@@ -985,21 +1282,29 @@ def _process_single_artist(
                     precision=precision,
                     status=skip_status,
                     processed_at=now_fn(),
+                    release_name=rel_name,
                 )
                 continue
 
-            tracks = get_all_album_tracks(
-                sp,
-                rel_id,
-                market=config.spotify_market,
-                request_delay=config.request_delay,
-                shutdown_event=shutdown_event,
-                wait_fn=wait_fn,
+            tracks = _run_catalog_read(
+                lambda reader_sp, effective_market, _rid=rel_id: get_all_album_tracks(
+                    reader_sp,
+                    _rid,
+                    market=effective_market,
+                    request_delay=config.request_delay,
+                    shutdown_event=shutdown_event,
+                    wait_fn=wait_fn,
+                )
             )
             if shutdown_event and shutdown_event.is_set():
                 return new_releases_added, tracks_added, True
 
             uris = select_release_track_uris(source_group, release, tracks, artist_id)
+            track_names = {
+                str(t.get("uri") or ""): str(t.get("name") or "")
+                for t in tracks
+                if isinstance(t, dict) and t.get("uri")
+            }
             if not uris:
                 store.mark_release_seen(
                     rel_id,
@@ -1009,6 +1314,7 @@ def _process_single_artist(
                     precision=precision,
                     status="no_matching_tracks",
                     processed_at=now_fn(),
+                    release_name=rel_name,
                 )
                 continue
 
@@ -1023,6 +1329,7 @@ def _process_single_artist(
                 request_delay=config.request_delay,
                 shutdown_event=shutdown_event,
                 wait_fn=wait_fn,
+                track_names=track_names,
             )
             if shutdown_event and shutdown_event.is_set():
                 return new_releases_added, tracks_added, True
@@ -1033,7 +1340,7 @@ def _process_single_artist(
                 logger.info(
                     "release_added artist=%s release=%s group=%s date=%s tracks=%d",
                     artist_name,
-                    release.get("name", rel_id),
+                    rel_name or rel_id,
                     source_group,
                     ceil_d,
                     added,
@@ -1047,6 +1354,7 @@ def _process_single_artist(
                 precision=precision,
                 status="completed",
                 processed_at=now_fn(),
+                release_name=rel_name,
             )
             if heartbeat_fn is not None:
                 heartbeat_fn()
@@ -1111,6 +1419,7 @@ def run_daily_safe_scan(
     config: Config,
     *,
     store: StateStore | None = None,
+    reader_pool: CatalogReaderPool | None = None,
     now_fn: Callable[[], float] = time.time,
     shutdown_event: threading.Event | None = None,
     wait_fn: Callable[[float], Any] | None = None,
@@ -1131,6 +1440,9 @@ def run_daily_safe_scan(
     """
     owns_store = store is None
     active_store = StateStore(config.state_db) if store is None else store
+    active_pool = (
+        CatalogReaderPool.from_config(sp, config) if reader_pool is None else reader_pool
+    )
     scan_started_at = now_fn()
     last_success = active_store.get_float_meta("last_completed_scan_ts", 0.0)
 
@@ -1146,7 +1458,10 @@ def run_daily_safe_scan(
         # One-time migration from legacy bot_state.json if present
         active_store.migrate_from_json(config.legacy_state_json)
 
-        blocked_until = active_store.get_float_meta("blocked_until", 0.0)
+        blocked_until = max(
+            active_store.get_float_meta("blocked_until", 0.0),
+            active_pool.get_blocked_until(active_store, "primary"),
+        )
         if scan_started_at < blocked_until:
             remaining_sec = int(blocked_until - scan_started_at)
             logger.info("scan_skipped_rate_limit_cooldown remaining_sec=%d", remaining_sec)
@@ -1202,8 +1517,15 @@ def run_daily_safe_scan(
             outcome = "SHUTDOWN"
             return outcome
         if rl_action in {RateLimitAction.STOP, RateLimitAction.RETRY}:
-            cooldown_until = now_fn() + max(retry_after, 60)
-            active_store.set_meta("blocked_until", str(cooldown_until))
+            cooldown_until = active_pool.mark_blocked(
+                active_store,
+                "primary",
+                retry_after_sec=retry_after,
+                reason="followed_artists_429",
+                now_ts=now_fn(),
+            )
+            existing_global = active_store.get_float_meta("blocked_until", 0.0)
+            active_store.set_meta("blocked_until", str(max(existing_global, cooldown_until)))
             alert_fn(
                 config,
                 "WARNING",
@@ -1266,6 +1588,7 @@ def run_daily_safe_scan(
         )
 
         consecutive_errors = 0
+        consecutive_artist_429 = 0
         idx = 0
         while idx < len(due_artists):
             if shutdown_event and shutdown_event.is_set():
@@ -1298,6 +1621,7 @@ def run_daily_safe_scan(
                     shutdown_event=shutdown_event,
                     wait_fn=wait_fn,
                     heartbeat_fn=_running_heartbeat,
+                    reader_pool=active_pool,
                 )
                 new_releases_total += rel_added
                 tracks_added_total += trk_added
@@ -1307,6 +1631,7 @@ def run_daily_safe_scan(
 
                 artists_checked += 1
                 consecutive_errors = 0
+                consecutive_artist_429 = 0
                 _update_health(
                     config,
                     status="running",
@@ -1340,6 +1665,227 @@ def run_daily_safe_scan(
                         outcome = "SHUTDOWN"
                         return outcome
 
+            except AllReadersUnavailableError as exc:
+                if exc.earliest_unblock_ts is not None:
+                    now_ts_err = now_fn()
+                    remaining_sec = max(int(exc.earliest_unblock_ts - now_ts_err), 60)
+                    existing_global = active_store.get_float_meta("blocked_until", 0.0)
+                    active_store.set_meta(
+                        "blocked_until", str(max(existing_global, exc.earliest_unblock_ts))
+                    )
+                    alert_fn(
+                        config,
+                        "WARNING",
+                        "All Spotify Readers Rate Limited",
+                        f"All configured Spotify readers are in cooldown; earliest resume in "
+                        f"{remaining_sec}s ({len(due_artists) - idx} artists remaining).",
+                    )
+                    _update_health(
+                        config,
+                        status="rate_limited",
+                        now_ts=now_ts_err,
+                        last_success_ts=last_success,
+                        last_error=f"All readers in cooldown ({remaining_sec}s)",
+                    )
+                    outcome = "RATE_LIMITED"
+                    return outcome
+
+                logger.error("all_readers_disabled reason=%s", exc.reason)
+                alert_fn(
+                    config,
+                    "ERROR",
+                    "All Spotify Readers Disabled",
+                    f"{exc.reason} ({len(due_artists) - idx} artists remaining).",
+                )
+                _update_health(
+                    config,
+                    status="error",
+                    now_ts=now_fn(),
+                    last_success_ts=last_success,
+                    last_error=exc.reason,
+                )
+                outcome = "ABORTED_ERRORS"
+                return outcome
+
+            except ReaderCallError as r_err:
+                exc = r_err.original
+                # Non-primary reader auth or 403 error: isolate & fail over without poisoning primary OAuth
+                if not r_err.is_primary and (
+                    isinstance(exc, SpotifyOauthError)
+                    or getattr(exc, "http_status", None) == 403
+                ):
+                    reason = f"http_403_or_auth_error: {exc}"
+                    active_pool.disable_slot(r_err.slot_id, reason)
+                    alert_fn(
+                        config,
+                        "WARNING",
+                        f"Spotify Reader Disabled ({r_err.label})",
+                        f"Catalog reader {r_err.label} failed with auth/403 ({exc}). "
+                        "Check that the app owner has Spotify Premium and credentials are valid. "
+                        "Failing over to next available reader.",
+                    )
+                    continue
+
+                if r_err.is_primary and isinstance(exc, SpotifyOauthError):
+                    logger.error("mid_scan_oauth_error artist=%s error=%s", artist_id, exc)
+                    _maybe_send_auth_alert(
+                        active_store, config, str(exc), now_ts=now_fn(), alert_fn=alert_fn
+                    )
+                    _update_health(
+                        config,
+                        status="auth_error",
+                        now_ts=now_fn(),
+                        last_success_ts=last_success,
+                        last_error=str(exc),
+                    )
+                    outcome = "AUTH_ERROR"
+                    return outcome
+
+                action, retry_after = handle_rate_limit(
+                    exc,
+                    max_retry_after_sec=config.max_retry_after_sec,
+                    shutdown_event=shutdown_event,
+                    wait_fn=wait_fn,
+                    heartbeat_fn=_running_heartbeat,
+                    now_ts=now_fn(),
+                )
+                if action == RateLimitAction.SHUTDOWN:
+                    outcome = "SHUTDOWN"
+                    return outcome
+                if action == RateLimitAction.RETRY:
+                    rate_limits_hit += 1
+                    consecutive_artist_429 += 1
+                    consecutive_errors = 0
+                    if (
+                        consecutive_artist_429 > config.max_artist_429_retries
+                        or rate_limits_hit > config.max_rate_limits_per_run
+                    ):
+                        active_pool.mark_blocked(
+                            active_store,
+                            r_err.slot_id,
+                            retry_after_sec=3600,
+                            reason="max_429_retries_exceeded",
+                            now_ts=now_fn(),
+                        )
+                        consecutive_artist_429 = 0
+                        # Try failover to another reader before aborting the scan
+                        try:
+                            next_slot = active_pool.get_active_slot(active_store, now_fn())
+                            logger.info(
+                                "reader_failover from=%s to=%s reason=max_retries",
+                                r_err.label,
+                                next_slot.label,
+                            )
+                            continue
+                        except AllReadersUnavailableError as unavail:
+                            cooldown_until = unavail.earliest_unblock_ts or (now_fn() + 3600)
+                            existing_global = active_store.get_float_meta("blocked_until", 0.0)
+                            active_store.set_meta(
+                                "blocked_until", str(max(existing_global, cooldown_until))
+                            )
+                            alert_fn(
+                                config,
+                                "WARNING",
+                                "Max 429 Retries Exceeded",
+                                f"Hit {rate_limits_hit} rate limits in one run; deferring remaining "
+                                f"{len(due_artists) - idx} artists.",
+                            )
+                            _update_health(
+                                config,
+                                status="rate_limited",
+                                now_ts=now_fn(),
+                                last_success_ts=last_success,
+                                last_error="Max 429 retries per run exceeded",
+                            )
+                            outcome = "RATE_LIMITED"
+                            return outcome
+                    continue
+
+                if action == RateLimitAction.STOP:
+                    rate_limits_hit += 1
+                    consecutive_artist_429 = 0
+                    reason_tag = "QUOTA_EXCEEDED" if is_quota_exceeded(exc) else "hard_429"
+                    cooldown_until = active_pool.mark_blocked(
+                        active_store,
+                        r_err.slot_id,
+                        retry_after_sec=retry_after,
+                        reason=reason_tag,
+                        now_ts=now_fn(),
+                    )
+                    if r_err.is_primary:
+                        existing_global = active_store.get_float_meta("blocked_until", 0.0)
+                        active_store.set_meta(
+                            "blocked_until", str(max(existing_global, cooldown_until))
+                        )
+                    # Check if another reader is available to continue seamlessly
+                    try:
+                        next_slot = active_pool.get_active_slot(active_store, now_fn())
+                        logger.info(
+                            "reader_failover from=%s to=%s reason=%s retry_after_sec=%d",
+                            r_err.label,
+                            next_slot.label,
+                            reason_tag,
+                            retry_after,
+                        )
+                        continue
+                    except AllReadersUnavailableError as unavail:
+                        effective_until = unavail.earliest_unblock_ts or cooldown_until
+                        existing_global = active_store.get_float_meta("blocked_until", 0.0)
+                        active_store.set_meta(
+                            "blocked_until", str(max(existing_global, effective_until))
+                        )
+                        alert_fn(
+                            config,
+                            "WARNING",
+                            f"Spotify Hard Rate Limit ({reason_tag})",
+                            f"Spotify requested {retry_after}s cooldown on {r_err.label} and no "
+                            f"other readers are available. Progress saved; remaining "
+                            f"{len(due_artists) - idx} artists will resume automatically after cooldown.",
+                        )
+                        _update_health(
+                            config,
+                            status="rate_limited",
+                            now_ts=now_fn(),
+                            last_success_ts=last_success,
+                            last_error=f"Hard 429 cooldown ({retry_after}s, {reason_tag})",
+                        )
+                        outcome = "RATE_LIMITED"
+                        return outcome
+
+                # Non-429 transient error from catalog reader
+                errors_hit += 1
+                consecutive_errors += 1
+                consecutive_artist_429 = 0
+                logger.error(
+                    "artist_scan_error artist=%s slot=%s attempt=%d/%d error=%s",
+                    artist.get("name", artist_id),
+                    r_err.label,
+                    consecutive_errors,
+                    config.max_consecutive_errors,
+                    exc,
+                )
+                if consecutive_errors >= config.max_consecutive_errors:
+                    alert_fn(
+                        config,
+                        "ERROR",
+                        "Scan Aborted After Consecutive Errors",
+                        f"Stopped after {consecutive_errors} consecutive errors (last: {exc}).",
+                    )
+                    _update_health(
+                        config,
+                        status="error",
+                        now_ts=now_fn(),
+                        last_success_ts=last_success,
+                        last_error=str(exc),
+                    )
+                    outcome = "ABORTED_ERRORS"
+                    return outcome
+
+                idx += 1
+                if wait_interruptible(config.safe_delay, shutdown_event, wait_fn=wait_fn):
+                    outcome = "SHUTDOWN"
+                    return outcome
+
             except SpotifyOauthError as exc:
                 logger.error("mid_scan_oauth_error artist=%s error=%s", artist_id, exc)
                 _maybe_send_auth_alert(
@@ -1356,6 +1902,7 @@ def run_daily_safe_scan(
                 return outcome
 
             except Exception as exc:
+                # Primary-only call exception (e.g. add_tracks_to_playlist)
                 action, retry_after = handle_rate_limit(
                     exc,
                     max_retry_after_sec=config.max_retry_after_sec,
@@ -1369,14 +1916,27 @@ def run_daily_safe_scan(
                     return outcome
                 if action == RateLimitAction.RETRY:
                     rate_limits_hit += 1
+                    consecutive_artist_429 += 1
                     consecutive_errors = 0
-                    if rate_limits_hit > config.max_rate_limits_per_run:
-                        cooldown_until = now_fn() + 3600
-                        active_store.set_meta("blocked_until", str(cooldown_until))
+                    if (
+                        consecutive_artist_429 > config.max_artist_429_retries
+                        or rate_limits_hit > config.max_rate_limits_per_run
+                    ):
+                        cooldown_until = active_pool.mark_blocked(
+                            active_store,
+                            "primary",
+                            retry_after_sec=3600,
+                            reason="primary_max_429_retries",
+                            now_ts=now_fn(),
+                        )
+                        existing_global = active_store.get_float_meta("blocked_until", 0.0)
+                        active_store.set_meta(
+                            "blocked_until", str(max(existing_global, cooldown_until))
+                        )
                         alert_fn(
                             config,
                             "WARNING",
-                            "Max 429 Retries Exceeded",
+                            "Max 429 Retries Exceeded (Primary)",
                             f"Hit {rate_limits_hit} rate limits in one run; deferring remaining "
                             f"{len(due_artists) - idx} artists for 1 hour.",
                         )
@@ -1392,21 +1952,32 @@ def run_daily_safe_scan(
                     continue
                 if action == RateLimitAction.STOP:
                     rate_limits_hit += 1
-                    cooldown_until = now_fn() + retry_after
-                    active_store.set_meta("blocked_until", str(cooldown_until))
+                    reason_tag = "QUOTA_EXCEEDED" if is_quota_exceeded(exc) else "hard_429"
+                    cooldown_until = active_pool.mark_blocked(
+                        active_store,
+                        "primary",
+                        retry_after_sec=retry_after,
+                        reason=f"primary_{reason_tag}",
+                        now_ts=now_fn(),
+                    )
+                    existing_global = active_store.get_float_meta("blocked_until", 0.0)
+                    active_store.set_meta(
+                        "blocked_until", str(max(existing_global, cooldown_until))
+                    )
                     alert_fn(
                         config,
                         "WARNING",
-                        "Spotify Hard Rate Limit (429 STOP)",
-                        f"Spotify requested {retry_after}s cooldown. Progress saved; remaining "
-                        f"{len(due_artists) - idx} artists will resume automatically after cooldown.",
+                        f"Spotify Hard Rate Limit on Primary ({reason_tag})",
+                        f"Spotify requested {retry_after}s cooldown on primary write client. "
+                        f"Progress saved; remaining {len(due_artists) - idx} artists will resume "
+                        "automatically after cooldown.",
                     )
                     _update_health(
                         config,
                         status="rate_limited",
                         now_ts=now_fn(),
                         last_success_ts=last_success,
-                        last_error=f"Hard 429 cooldown ({retry_after}s)",
+                        last_error=f"Hard 429 cooldown ({retry_after}s, {reason_tag})",
                     )
                     outcome = "RATE_LIMITED"
                     return outcome
@@ -1414,6 +1985,7 @@ def run_daily_safe_scan(
                 # Non-429 transient error
                 errors_hit += 1
                 consecutive_errors += 1
+                consecutive_artist_429 = 0
                 logger.error(
                     "artist_scan_error artist=%s attempt=%d/%d error=%s",
                     artist.get("name", artist_id),
@@ -1477,7 +2049,23 @@ def run_daily_safe_scan(
         return outcome
 
     finally:
-        duration_sec = round(now_fn() - scan_started_at, 2)
+        finished_ts = now_fn()
+        duration_sec = round(finished_ts - scan_started_at, 2)
+        try:
+            active_store.record_scan_run(
+                started_at=scan_started_at,
+                finished_at=finished_ts,
+                outcome=outcome,
+                artists_total=artists_total,
+                artists_checked=artists_checked,
+                new_releases=new_releases_total,
+                tracks_added=tracks_added_total,
+                rate_limits_429=rate_limits_hit,
+                errors=errors_hit,
+                duration_sec=duration_sec,
+            )
+        except Exception as rec_exc:
+            logger.warning("scan_run_record_failed error=%s", rec_exc)
         logger.info(
             "scan_summary outcome=%s artists_total=%d artists_checked=%d "
             "new_releases=%d tracks_added=%d rate_limits_429=%d errors=%d duration_sec=%.2f",
@@ -1554,15 +2142,35 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
 
 
 def run_daemon(config: Config, shutdown_event: threading.Event) -> int:
-    """Run startup scan and keep scheduled daily scans alive with clean SIGTERM shutdown."""
+    """Run startup scan, optional read-only dashboard, and scheduled daily scans with clean SIGTERM shutdown."""
     logger.info(
-        "daemon_started run_time=%s market=%s new_artist_policy=%s data_dir=%s playlist_id=%s",
+        "daemon_started run_time=%s market=%s new_artist_policy=%s data_dir=%s playlist_id=%s readers=%d dashboard=%s:%d",
         config.run_time,
         config.spotify_market,
         config.new_artist_policy,
         config.data_dir,
         config.playlist_id,
+        len(config.reader_apps) + 1,
+        config.dashboard_host if config.dashboard_enabled else "disabled",
+        config.dashboard_port,
     )
+
+    # Ensure SQLite schema & legacy migration are complete before starting dashboard
+    try:
+        with StateStore(config.state_db) as init_store:
+            init_store.migrate_from_json(config.legacy_state_json)
+    except Exception as exc:
+        logger.warning("initial_store_setup_failed error=%s", exc)
+
+    dashboard_server = None
+    dashboard_thread: threading.Thread | None = None
+    if config.dashboard_enabled:
+        try:
+            from web_dashboard import start_dashboard_background
+
+            dashboard_server, dashboard_thread = start_dashboard_background(config)
+        except Exception as exc:
+            logger.error("dashboard_start_failed error=%s", exc)
 
     def _job() -> None:
         try:
@@ -1572,33 +2180,43 @@ def run_daemon(config: Config, shutdown_event: threading.Event) -> int:
             logger.exception("scheduled_job_exception error=%s", exc)
             send_alert(config, "ERROR", "Scheduled Job Crash", str(exc))
 
-    # Immediate startup scan (respects blocked_until & freshness window)
-    _job()
+    try:
+        # Immediate startup scan (respects blocked_until & freshness window)
+        _job()
 
-    scheduler = schedule.Scheduler()
-    scheduler.every().day.at(config.run_time).do(_job)
-    logger.info("scheduler_armed next_run=%s", scheduler.next_run)
+        scheduler = schedule.Scheduler()
+        scheduler.every().day.at(config.run_time).do(_job)
+        logger.info("scheduler_armed next_run=%s", scheduler.next_run)
 
-    while not shutdown_event.is_set():
-        try:
-            scheduler.run_pending()
-        except Exception as exc:
-            logger.exception("scheduler_loop_error error=%s", exc)
+        while not shutdown_event.is_set():
+            try:
+                scheduler.run_pending()
+            except Exception as exc:
+                logger.exception("scheduler_loop_error error=%s", exc)
 
-        # Keep health heartbeat fresh while idle between daily runs
-        now_ts = time.time()
-        try:
-            existing_health: dict[str, Any] = {}
-            if config.health_file.exists():
-                with open(config.health_file, "r", encoding="utf-8") as fh:
-                    existing_health = json.load(fh)
-            existing_health["heartbeat_ts"] = now_ts
-            existing_health.setdefault("last_scan_status", "ok")
-            write_health_atomic(config.health_file, existing_health)
-        except (OSError, json.JSONDecodeError):
-            _update_health(config, status="ok", now_ts=now_ts)
+            # Keep health heartbeat fresh while idle between daily runs
+            now_ts = time.time()
+            try:
+                existing_health: dict[str, Any] = {}
+                if config.health_file.exists():
+                    with open(config.health_file, "r", encoding="utf-8") as fh:
+                        existing_health = json.load(fh)
+                existing_health["heartbeat_ts"] = now_ts
+                existing_health.setdefault("last_scan_status", "ok")
+                write_health_atomic(config.health_file, existing_health)
+            except (OSError, json.JSONDecodeError):
+                _update_health(config, status="ok", now_ts=now_ts)
 
-        shutdown_event.wait(timeout=60)
+            shutdown_event.wait(timeout=60)
+    finally:
+        if dashboard_server is not None:
+            try:
+                dashboard_server.shutdown()
+                dashboard_server.server_close()
+            except Exception as exc:
+                logger.warning("dashboard_shutdown_error error=%s", exc)
+        if dashboard_thread is not None:
+            dashboard_thread.join(timeout=5.0)
 
     logger.info("daemon_stopped_cleanly")
     return 0

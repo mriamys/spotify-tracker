@@ -38,7 +38,7 @@ jobs:
         run: bash -n scripts/deploy.sh
 
       - name: Run Ruff lint
-        run: ruff check spotify_bot.py state_store.py tests
+        run: ruff check spotify_bot.py state_store.py web_dashboard.py tests
 
       - name: Run unit tests
         run: python -m pytest -q

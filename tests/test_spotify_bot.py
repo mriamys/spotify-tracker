@@ -668,3 +668,272 @@ def test_send_alert_redacts_secrets_from_exception_logs(
     assert "SECRET_TG_TOKEN_123" not in combined
     assert "secret-hook-xyz" not in combined
     assert "<redacted>" in combined
+
+
+# ==================== 429 QUOTA_EXCEEDED, READER POOL & DASHBOARD TESTS ====================
+
+
+def test_raw_session_preserves_429_retry_after_and_quota_exceeded_over_real_http() -> None:
+    """Prove via real loopback HTTPServer that urllib3 does NOT strip Retry-After or QUOTA_EXCEEDED."""
+    from http.server import BaseHTTPRequestHandler, HTTPServer
+
+    import spotipy
+
+    class _QuotaHandler(BaseHTTPRequestHandler):
+        def log_message(self, format: str, *args: Any) -> None:
+            pass
+
+        def do_GET(self) -> None:
+            body = json.dumps(
+                {
+                    "error": {
+                        "status": 429,
+                        "message": "Too many requests",
+                        "reason": "QUOTA_EXCEEDED",
+                    }
+                }
+            ).encode("utf-8")
+            self.send_response(429)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Retry-After", "86164")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+    server = HTTPServer(("127.0.0.1", 0), _QuotaHandler)
+    port = server.server_port
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    try:
+        sp = spotipy.Spotify(
+            auth="dummy-token",
+            requests_session=spotify_bot._create_raw_session(),
+            retries=0,
+            status_retries=0,
+            requests_timeout=5,
+        )
+        sp.prefix = f"http://127.0.0.1:{port}/v1/"
+
+        with pytest.raises(spotipy.SpotifyException) as exc_info:
+            sp.artist_albums("artist123", include_groups="album", limit=10)
+
+        exc = exc_info.value
+        assert exc.http_status == 429
+        assert exc.headers.get("Retry-After") == "86164"
+        assert spotify_bot.is_quota_exceeded(exc) is True
+
+        slept: list[float] = []
+        action, retry_after = spotify_bot.handle_rate_limit(
+            exc, wait_fn=slept.append
+        )
+        assert action == spotify_bot.RateLimitAction.STOP
+        assert retry_after == 86169  # 86164 + 5s buffer
+        assert slept == []
+    finally:
+        server.shutdown()
+        server.server_close()
+        thread.join(timeout=2.0)
+
+
+def test_quota_exceeded_without_retry_after_defaults_to_86400() -> None:
+    class _QuotaErr(Exception):
+        http_status = 429
+        headers: dict[str, str] = {}
+        reason = "QUOTA_EXCEEDED"
+        msg = "Too many requests"
+
+    slept: list[float] = []
+    action, retry_after = spotify_bot.handle_rate_limit(_QuotaErr(), wait_fn=slept.append)
+    assert action == spotify_bot.RateLimitAction.STOP
+    assert retry_after == 86405  # 86400 + 5s buffer
+    assert slept == []
+
+
+def test_reader_pool_failover_on_quota_exceeded(tmp_path: Path) -> None:
+    cfg = make_config(tmp_path)
+    with StateStore(cfg.state_db) as store:
+        store.set_meta("initial_scan_done", "true")
+
+    primary_sp = FakeSpotify(
+        followed_pages=[
+            {"artists": {"items": [{"id": "a1", "name": "Artist One"}], "cursors": {"after": None}}}
+        ],
+        releases_by_artist={
+            ("a1", "album"): [
+                {"id": "rel1", "name": "New Album", "album_type": "album", "release_date": "2026-12-27"}
+            ]
+        },
+        tracks_by_album={
+            "rel1": [{"uri": "spotify:track:t1", "name": "Track One", "artists": [{"id": "a1"}]}]
+        },
+    )
+
+    class _QuotaErr(Exception):
+        http_status = 429
+        headers = {"Retry-After": "86400"}
+        reason = "QUOTA_EXCEEDED"
+        msg = "Too many requests"
+
+    reader_sp = FakeSpotify()
+    reader_sp.album_error_plan[("a1", "album")] = [_QuotaErr()]
+
+    pool = spotify_bot.CatalogReaderPool(
+        [
+            spotify_bot.ReaderSlot(
+                slot_id="reader_1631e480",
+                label="reader-1 (1631...f2bb)",
+                client=reader_sp,  # type: ignore[arg-type]
+                is_primary=False,
+            ),
+            spotify_bot.ReaderSlot(
+                slot_id="primary",
+                label="primary (cid)",
+                client=primary_sp,  # type: ignore[arg-type]
+                is_primary=True,
+            ),
+        ]
+    )
+
+    now = 1798370000.0
+    outcome = spotify_bot.run_daily_safe_scan(
+        primary_sp,
+        cfg,
+        reader_pool=pool,
+        now_fn=lambda: now,
+        wait_fn=lambda _: None,
+        alert_fn=lambda *_: None,
+    )
+    assert outcome == "OK"
+    assert len(primary_sp.posted_batches) == 1
+    assert primary_sp.posted_batches[0][1] == ["spotify:track:t1"]
+
+    with StateStore(cfg.state_db) as store:
+        assert store.get_float_meta("reader_blocked_until:reader_1631e480") > now + 80000
+        assert store.get_float_meta("blocked_until") == 0.0
+        run_row = store.conn.execute("SELECT * FROM scan_runs ORDER BY id DESC LIMIT 1").fetchone()
+        assert run_row is not None
+        assert run_row["outcome"] == "OK"
+        assert run_row["tracks_added"] == 1
+        track_row = store.conn.execute("SELECT track_name FROM added_tracks WHERE track_uri='spotify:track:t1'").fetchone()
+        assert track_row["track_name"] == "Track One"
+
+
+def test_secondary_reader_oauth_error_does_not_poison_primary_auth(tmp_path: Path) -> None:
+    from spotipy.oauth2 import SpotifyOauthError
+
+    cfg = make_config(tmp_path)
+    with StateStore(cfg.state_db) as store:
+        store.set_meta("initial_scan_done", "true")
+
+    primary_sp = FakeSpotify(
+        followed_pages=[
+            {"artists": {"items": [{"id": "a1", "name": "Artist One"}], "cursors": {"after": None}}}
+        ],
+        releases_by_artist={("a1", "album"): []},
+    )
+    broken_reader = FakeSpotify()
+    broken_reader.album_error_plan[("a1", "album")] = [SpotifyOauthError("invalid_client")]
+
+    pool = spotify_bot.CatalogReaderPool(
+        [
+            spotify_bot.ReaderSlot(
+                slot_id="reader_bad",
+                label="reader-1 (bad)",
+                client=broken_reader,  # type: ignore[arg-type]
+                is_primary=False,
+            ),
+            spotify_bot.ReaderSlot(
+                slot_id="primary",
+                label="primary (cid)",
+                client=primary_sp,  # type: ignore[arg-type]
+                is_primary=True,
+            ),
+        ]
+    )
+
+    outcome = spotify_bot.run_daily_safe_scan(
+        primary_sp,
+        cfg,
+        reader_pool=pool,
+        now_fn=lambda: 1798370000.0,
+        wait_fn=lambda _: None,
+        alert_fn=lambda *_: None,
+    )
+    assert outcome == "OK"
+    health = json.loads(cfg.health_file.read_text(encoding="utf-8"))
+    assert health["last_scan_status"] == "ok"
+
+
+def test_dashboard_endpoints_security_and_pwa_assets(tmp_path: Path) -> None:
+    import urllib.error
+    import urllib.request
+
+    import web_dashboard
+
+    cfg = make_config(
+        tmp_path,
+        client_id="aaaaaaaaaaaaaaaaaaaaaa",
+        client_secret="SUPER_SECRET_SHOULD_NEVER_LEAK",
+        playlist_id="3xJaoilpfaFJmnxZdKkkmr",
+        reader_apps=(("1631e480ad8f402f95fd96412e80f2bb", "READER_SECRET_NEVER_LEAK"),),
+        dashboard_host="127.0.0.1",
+        dashboard_port=0,
+    )
+
+    server, thread = web_dashboard.start_dashboard_background(cfg)
+    base = f"http://127.0.0.1:{server.server_port}"
+    try:
+        # 1. Missing DB returns 200 initializing state (not 500)
+        with urllib.request.urlopen(f"{base}/api/stats", timeout=5) as resp:
+            assert resp.status == 200
+            body_text = resp.read().decode("utf-8")
+            assert "SUPER_SECRET_SHOULD_NEVER_LEAK" not in body_text
+            assert "READER_SECRET_NEVER_LEAK" not in body_text
+            data = json.loads(body_text)
+            assert data["health"]["last_scan_status"] == "initializing"
+            assert data["summary"]["playlist_url"] == "https://open.spotify.com/playlist/3xJaoilpfaFJmnxZdKkkmr"
+            assert len(data["readers"]) == 2
+
+        # 2. Populate DB and verify live stats
+        with StateStore(cfg.state_db) as store:
+            store.upsert_artist("6GhcI55xfZf5vqmmNqYzxW", artist_name="The Paradox", baseline_date="2026-12-23", is_fully_seeded=True, last_scanned_at=1798370000.0)
+            store.mark_release_seen("4GpCWUYCFhE8ZelUvMsCob", "6GhcI55xfZf5vqmmNqYzxW", source_group="single", release_date="2026-12-23", precision="day", status="completed", processed_at=1798370000.0, release_name="A Thousand Miles")
+            store.record_added_tracks(["spotify:track:7dH5ZE4SqM75UtoRwVputr"], release_id="4GpCWUYCFhE8ZelUvMsCob", artist_id="6GhcI55xfZf5vqmmNqYzxW", added_at=1798370000.0, track_names={"spotify:track:7dH5ZE4SqM75UtoRwVputr": "A Thousand Miles"})
+            store.record_scan_run(started_at=1798369900.0, finished_at=1798370000.0, outcome="OK", artists_total=1, artists_checked=1, new_releases=1, tracks_added=1, rate_limits_429=0, errors=0, duration_sec=100.0)
+
+        with urllib.request.urlopen(f"{base}/api/stats", timeout=5) as resp:
+            stats = json.loads(resp.read().decode("utf-8"))
+            assert stats["summary"]["artists_total"] == 1
+            assert stats["summary"]["added_tracks_total"] == 1
+            assert stats["recent_releases"][0]["release_name"] == "A Thousand Miles"
+            assert stats["recent_runs"][0]["outcome"] == "OK"
+
+        # 3. HTML + CSP + PWA manifest & iOS icon
+        with urllib.request.urlopen(f"{base}/", timeout=5) as resp:
+            assert resp.status == 200
+            assert "script-src 'self'" in resp.headers.get("Content-Security-Policy", "")
+            assert resp.headers.get("X-Frame-Options") == "DENY"
+            html = resp.read().decode("utf-8")
+            assert "apple-mobile-web-app-capable" in html
+            assert "manifest.webmanifest" in html
+
+        with urllib.request.urlopen(f"{base}/manifest.webmanifest", timeout=5) as resp:
+            manifest = json.loads(resp.read().decode("utf-8"))
+            assert manifest["display"] == "standalone"
+
+        with urllib.request.urlopen(f"{base}/apple-touch-icon.png", timeout=5) as resp:
+            png = resp.read()
+            assert png.startswith(b"\x89PNG\r\n\x1a\n")
+
+        with urllib.request.urlopen(f"{base}/healthz", timeout=5) as resp:
+            assert resp.status == 200
+
+        # 4. POST rejected with 405 Method Not Allowed
+        req = urllib.request.Request(f"{base}/", method="POST", data=b"{}")
+        with pytest.raises(urllib.error.HTTPError) as http_err:
+            urllib.request.urlopen(req, timeout=5)
+        assert http_err.value.code == 405
+    finally:
+        server.shutdown()
+        server.server_close()
+        thread.join(timeout=2.0)

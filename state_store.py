@@ -9,7 +9,7 @@ import sqlite3
 import time
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any
+from typing import Any, Mapping
 
 logger = logging.getLogger("spotify_tracker")
 
@@ -71,6 +71,7 @@ class StateStore:
                     release_date_precision TEXT NOT NULL DEFAULT 'day',
                     status TEXT NOT NULL DEFAULT 'completed',
                     processed_at REAL NOT NULL,
+                    release_name TEXT NOT NULL DEFAULT '',
                     PRIMARY KEY (release_id, artist_id)
                 );
 
@@ -78,7 +79,22 @@ class StateStore:
                     track_uri TEXT PRIMARY KEY,
                     release_id TEXT NOT NULL,
                     artist_id TEXT NOT NULL,
-                    added_at REAL NOT NULL
+                    added_at REAL NOT NULL,
+                    track_name TEXT NOT NULL DEFAULT ''
+                );
+
+                CREATE TABLE IF NOT EXISTS scan_runs (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    started_at REAL NOT NULL,
+                    finished_at REAL NOT NULL,
+                    outcome TEXT NOT NULL,
+                    artists_total INTEGER NOT NULL DEFAULT 0,
+                    artists_checked INTEGER NOT NULL DEFAULT 0,
+                    new_releases INTEGER NOT NULL DEFAULT 0,
+                    tracks_added INTEGER NOT NULL DEFAULT 0,
+                    rate_limits_429 INTEGER NOT NULL DEFAULT 0,
+                    errors INTEGER NOT NULL DEFAULT 0,
+                    duration_sec REAL NOT NULL DEFAULT 0.0
                 );
 
                 CREATE INDEX IF NOT EXISTS idx_artists_last_scanned
@@ -86,8 +102,32 @@ class StateStore:
 
                 CREATE INDEX IF NOT EXISTS idx_seen_releases_artist
                     ON seen_releases (artist_id);
+
+                CREATE INDEX IF NOT EXISTS idx_seen_releases_processed
+                    ON seen_releases (processed_at DESC);
+
+                CREATE INDEX IF NOT EXISTS idx_added_tracks_added_at
+                    ON added_tracks (added_at DESC);
+
+                CREATE INDEX IF NOT EXISTS idx_added_tracks_artist
+                    ON added_tracks (artist_id);
+
+                CREATE INDEX IF NOT EXISTS idx_added_tracks_release
+                    ON added_tracks (release_id);
+
+                CREATE INDEX IF NOT EXISTS idx_scan_runs_started
+                    ON scan_runs (started_at DESC);
                 """
             )
+            self._ensure_column("seen_releases", "release_name", "TEXT NOT NULL DEFAULT ''")
+            self._ensure_column("added_tracks", "track_name", "TEXT NOT NULL DEFAULT ''")
+
+    def _ensure_column(self, table: str, column: str, definition: str) -> None:
+        cols = {
+            row["name"] for row in self.conn.execute(f"PRAGMA table_info({table})").fetchall()
+        }
+        if column not in cols:
+            self.conn.execute(f"ALTER TABLE {table} ADD COLUMN {column} {definition}")
 
     def close(self) -> None:
         self.conn.close()
@@ -273,17 +313,22 @@ class StateStore:
         precision: str,
         status: str,
         processed_at: float,
+        release_name: str = "",
     ) -> None:
         with self.conn:
             self.conn.execute(
                 """
                 INSERT INTO seen_releases (
                     release_id, artist_id, source_group, release_date,
-                    release_date_precision, status, processed_at
-                ) VALUES (?, ?, ?, ?, ?, ?, ?)
+                    release_date_precision, status, processed_at, release_name
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
                 ON CONFLICT(release_id, artist_id) DO UPDATE SET
                     status = excluded.status,
-                    processed_at = excluded.processed_at
+                    processed_at = excluded.processed_at,
+                    release_name = CASE
+                        WHEN excluded.release_name != '' THEN excluded.release_name
+                        ELSE seen_releases.release_name
+                    END
                 """,
                 (
                     release_id,
@@ -293,6 +338,7 @@ class StateStore:
                     precision,
                     status,
                     float(processed_at),
+                    str(release_name or ""),
                 ),
             )
 
@@ -322,18 +368,62 @@ class StateStore:
         release_id: str,
         artist_id: str,
         added_at: float,
+        track_names: Mapping[str, str] | None = None,
     ) -> int:
         if not track_uris:
             return 0
+        names_map = track_names or {}
         with self.conn:
             cursor = self.conn.executemany(
                 """
-                INSERT OR IGNORE INTO added_tracks (track_uri, release_id, artist_id, added_at)
-                VALUES (?, ?, ?, ?)
+                INSERT OR IGNORE INTO added_tracks (
+                    track_uri, release_id, artist_id, added_at, track_name
+                )
+                VALUES (?, ?, ?, ?, ?)
                 """,
-                [(uri, release_id, artist_id, float(added_at)) for uri in track_uris],
+                [
+                    (uri, release_id, artist_id, float(added_at), str(names_map.get(uri) or ""))
+                    for uri in track_uris
+                ],
             )
         return cursor.rowcount if cursor.rowcount is not None and cursor.rowcount >= 0 else len(track_uris)
+
+    def record_scan_run(
+        self,
+        *,
+        started_at: float,
+        finished_at: float,
+        outcome: str,
+        artists_total: int,
+        artists_checked: int,
+        new_releases: int,
+        tracks_added: int,
+        rate_limits_429: int,
+        errors: int,
+        duration_sec: float,
+    ) -> None:
+        with self.conn:
+            self.conn.execute(
+                """
+                INSERT INTO scan_runs (
+                    started_at, finished_at, outcome, artists_total,
+                    artists_checked, new_releases, tracks_added,
+                    rate_limits_429, errors, duration_sec
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    float(started_at),
+                    float(finished_at),
+                    str(outcome),
+                    int(artists_total),
+                    int(artists_checked),
+                    int(new_releases),
+                    int(tracks_added),
+                    int(rate_limits_429),
+                    int(errors),
+                    float(duration_sec),
+                ),
+            )
 
     def count_added_tracks(self) -> int:
         row = self.conn.execute("SELECT COUNT(*) AS cnt FROM added_tracks").fetchone()

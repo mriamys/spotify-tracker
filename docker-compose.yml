@@ -19,6 +19,11 @@ services:
       - STATE_FILE=/app/data/bot_state.json
       - SPOTIFY_CACHE_PATH=/app/data/.cache
       - HEALTH_FILE=/app/data/health.json
+      - DASHBOARD_ENABLED=true
+      - DASHBOARD_HOST=0.0.0.0
+      - DASHBOARD_PORT=8096
+    ports:
+      - "127.0.0.1:8096:8096"
     volumes:
       - ./data:/app/data
     logging:

@@ -74,4 +74,12 @@ if [ "$COPIED_LEGACY_CACHE" -eq 1 ]; then
   rm -f .cache
 fi
 
+if command -v curl >/dev/null 2>&1; then
+  if curl -fsS --max-time 5 http://127.0.0.1:8096/healthz >/dev/null; then
+    echo "[deploy] Dashboard /healthz OK on 127.0.0.1:8096"
+  else
+    echo "[deploy] WARNING: Dashboard /healthz did not respond on 127.0.0.1:8096"
+  fi
+fi
+
 echo "[deploy] Deploy succeeded at $(git rev-parse --short HEAD)"
