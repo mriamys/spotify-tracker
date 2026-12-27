@@ -1,4 +1,4 @@
-"""Lightweight read-only Web Statistics Dashboard (PWA / iPhone Home Screen ready)."""
+"""Lightweight read-only Web Statistics Dashboard (Hi-Fi Telemetry PWA for iPhone & Desktop)."""
 
 from __future__ import annotations
 
@@ -27,7 +27,8 @@ SOCKET_TIMEOUT_SEC = 10.0
 CSP_HEADER = (
     "default-src 'self'; "
     "script-src 'self'; "
-    "style-src 'self'; "
+    "style-src 'self' https://fonts.googleapis.com; "
+    "font-src 'self' https://fonts.gstatic.com; "
     "img-src 'self' data:; "
     "connect-src 'self'; "
     "base-uri 'none'; "
@@ -42,37 +43,38 @@ def _mask_client_id(client_id: str) -> str:
 
 
 def _build_apple_touch_icon_png(size: int = 180) -> bytes:
-    """Generate a crisp 180x180 PNG icon (dark surface + Spotify-green radar waves) using stdlib only."""
-    bg = (11, 15, 20, 255)
-    card = (19, 27, 36, 255)
-    green = (29, 185, 84, 255)
-    bright = (110, 231, 148, 255)
+    """Generate a crisp 180x180 PNG icon (obsidian faceplate + phosphor radar arcs) via stdlib."""
+    bg = (7, 9, 11, 255)
+    disc = (15, 20, 26, 255)
+    ring = (34, 46, 58, 255)
+    green = (30, 215, 96, 255)
+    core = (158, 255, 192, 255)
 
     cx = size / 2.0
     cy = size / 2.0
-    outer_r = size * 0.41
+    outer_r = size * 0.43
     rows: list[bytes] = []
 
     for y in range(size):
-        row = bytearray([0])  # PNG filter type 0 (None)
+        row = bytearray([0])
         dy = y - cy
         for x in range(size):
             dx = x - cx
             dist = math.hypot(dx, dy)
             px = bg
             if dist <= outer_r:
-                px = card
-                # Concentric radar arcs + center dot
-                if dist <= size * 0.085:
-                    px = bright
+                px = disc
+                if abs(dist - outer_r) <= 2.2:
+                    px = ring
+                elif dist <= size * 0.08:
+                    px = core
                 elif (
-                    abs(dist - size * 0.18) <= 4.5
-                    or abs(dist - size * 0.28) <= 4.5
-                    or abs(dist - size * 0.37) <= 3.5
+                    abs(dist - size * 0.175) <= 4.2
+                    or abs(dist - size * 0.275) <= 4.2
+                    or abs(dist - size * 0.365) <= 3.2
                 ):
-                    # Draw clean top-right/upper wave arcs like sound/radar rings
                     angle = math.degrees(math.atan2(dy, dx))
-                    if -145 <= angle <= -35 or 35 <= angle <= 145:
+                    if -140 <= angle <= -40 or 40 <= angle <= 140:
                         px = green
             row.extend(px)
         rows.append(bytes(row))
@@ -95,11 +97,11 @@ def _build_apple_touch_icon_png(size: int = 180) -> bytes:
 APPLE_TOUCH_ICON_PNG = _build_apple_touch_icon_png(180)
 
 ICON_SVG = """<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 180 180">
-  <rect width="180" height="180" rx="40" fill="#0b0f14"/>
-  <circle cx="90" cy="90" r="72" fill="#131b24"/>
-  <path d="M52 70a52 52 0 0 1 76 0" fill="none" stroke="#1db954" stroke-width="10" stroke-linecap="round"/>
-  <path d="M64 84a36 36 0 0 1 52 0" fill="none" stroke="#1db954" stroke-width="10" stroke-linecap="round"/>
-  <circle cx="90" cy="104" r="13" fill="#6ee794"/>
+  <rect width="180" height="180" rx="42" fill="#07090b"/>
+  <circle cx="90" cy="90" r="74" fill="#0f141a" stroke="#222e3a" stroke-width="3"/>
+  <path d="M50 68a54 54 0 0 1 80 0" fill="none" stroke="#1ed760" stroke-width="9" stroke-linecap="round"/>
+  <path d="M63 83a36 36 0 0 1 54 0" fill="none" stroke="#1ed760" stroke-width="9" stroke-linecap="round"/>
+  <circle cx="90" cy="105" r="12" fill="#9effc0"/>
 </svg>
 """.encode("utf-8")
 
@@ -107,12 +109,12 @@ MANIFEST_JSON = json.dumps(
     {
         "name": "Spotify Tracker",
         "short_name": "Spotify",
-        "description": "Статистика и мониторинг новых релизов Spotify",
+        "description": "Радар новых релизов и очередь сканирования Spotify",
         "start_url": "/",
         "scope": "/",
         "display": "standalone",
-        "background_color": "#0b0f14",
-        "theme_color": "#0b0f14",
+        "background_color": "#07090b",
+        "theme_color": "#07090b",
         "icons": [
             {
                 "src": "/apple-touch-icon.png",
@@ -135,148 +137,154 @@ INDEX_HTML = """<!DOCTYPE html>
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
-  <title>Spotify Tracker</title>
-  <meta name="theme-color" content="#0b0f14">
+  <title>Spotify Tracker — Radar Console</title>
+  <meta name="theme-color" content="#07090b">
   <meta name="apple-mobile-web-app-capable" content="yes">
   <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
-  <meta name="apple-mobile-web-app-title" content="Spotify Tracker">
+  <meta name="apple-mobile-web-app-title" content="Spotify">
   <link rel="manifest" href="/manifest.webmanifest">
   <link rel="apple-touch-icon" sizes="180x180" href="/apple-touch-icon.png">
   <link rel="icon" type="image/svg+xml" href="/icon.svg">
+  <link rel="preconnect" href="https://fonts.googleapis.com">
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+  <link href="https://fonts.googleapis.com/css2?family=JetBrains+Mono:wght@400;500;600;700&family=Space+Grotesk:wght@400;500;600;700&family=Syne:wght@600;700;800&display=swap" rel="stylesheet">
   <link rel="stylesheet" href="/style.css">
 </head>
 <body>
+  <div class="grain" aria-hidden="true"></div>
   <div class="shell">
     <header class="topbar">
       <div class="brand">
-        <img src="/icon.svg" alt="Spotify Tracker" class="brand-icon" width="38" height="38">
-        <div>
+        <div class="radar-orb" id="radarOrb" aria-hidden="true">
+          <span class="radar-sweep"></span>
+          <span class="radar-core"></span>
+        </div>
+        <div class="brand-copy">
+          <div class="eyebrow">RELEASE RADAR TELEMETRY</div>
           <h1>Spotify Tracker</h1>
-          <p class="subtitle" id="scheduleMeta">Загрузка статуса...</p>
         </div>
       </div>
       <div class="top-actions">
-        <a id="playlistLink" class="btn btn-primary" target="_blank" rel="noopener noreferrer">Плейлист</a>
-        <button id="refreshBtn" class="btn btn-ghost" type="button">Обновить</button>
+        <a id="playlistLink" class="btn btn-signal" target="_blank" rel="noopener noreferrer">Плейлист ↗</a>
+        <button id="refreshBtn" class="btn btn-metal" type="button" aria-label="Обновить данные">↻</button>
       </div>
     </header>
 
-    <section id="statusBanner" class="banner banner-muted" aria-live="polite">
-      <span class="dot" id="statusDot"></span>
-      <div class="banner-text">
-        <strong id="statusTitle">Подключение...</strong>
-        <span id="statusDetail"></span>
+    <section class="hero-deck">
+      <article class="panel radar-deck" id="radarDeck">
+        <div class="deck-head">
+          <div class="status-chip" id="statusChip">
+            <span class="led" id="statusLed"></span>
+            <span id="statusLabel">ПОДКЛЮЧЕНИЕ</span>
+          </div>
+          <span class="mono-meta" id="nextScanCountdown">—</span>
+        </div>
+
+        <div class="queue-hero">
+          <div class="queue-figure">
+            <span class="big-num" id="queueBigNum">—</span>
+            <span class="big-denom" id="queueBigDenom">/ —</span>
+          </div>
+          <div class="queue-caption">
+            <strong id="queueHeadline">Загрузка очереди...</strong>
+            <span id="queueSubline">Читаем состояние SQLite WAL</span>
+          </div>
+        </div>
+
+        <div class="led-meter" id="ledMeter" role="progressbar" aria-valuemin="0" aria-valuemax="100" aria-valuenow="0"></div>
+
+        <div class="deck-foot">
+          <div class="live-ticker">
+            <span class="ticker-tag" id="tickerTag">ОЧЕРЕДЬ</span>
+            <span class="ticker-text" id="tickerText">—</span>
+          </div>
+          <span class="mono-meta" id="scheduleMeta">04:15 · UA</span>
+        </div>
+      </article>
+
+      <aside class="panel rack-panel">
+        <div class="deck-head">
+          <span class="panel-title">API КАНАЛЫ</span>
+          <span class="mono-meta" id="readersRatio">—</span>
+        </div>
+        <div id="readersList" class="channels"></div>
+        <div class="rack-foot">
+          <span class="mono-meta" id="appearsOnMeta">appears_on: —</span>
+          <span class="mono-meta" id="lastSuccessMeta">успех: —</span>
+        </div>
+      </aside>
+    </section>
+
+    <section class="metrics-strip">
+      <article class="panel metric-card">
+        <span class="metric-label">АРТИСТОВ В БАЗЕ</span>
+        <strong class="metric-val" id="kpiArtists">—</strong>
+        <span class="metric-sub" id="kpiSeeded">—</span>
+      </article>
+      <article class="panel metric-card">
+        <span class="metric-label">ОСТАЛОСЬ В ОЧЕРЕДИ</span>
+        <strong class="metric-val accent" id="kpiDue">—</strong>
+        <span class="metric-sub" id="kpiFreshSub">—</span>
+      </article>
+      <article class="panel metric-card">
+        <span class="metric-label">ПРОСМОТРЕНО РЕЛИЗОВ</span>
+        <strong class="metric-val" id="kpiSeen">—</strong>
+        <span class="metric-sub">дедупликация SQLite</span>
+      </article>
+      <article class="panel metric-card">
+        <span class="metric-label">ДОБАВЛЕНО ТРЕКОВ</span>
+        <strong class="metric-val" id="kpiTracks">—</strong>
+        <span class="metric-sub" id="kpiRecentReleases">—</span>
+      </article>
+    </section>
+
+    <section class="console-section">
+      <div class="console-bar">
+        <nav class="segmented" role="tablist">
+          <button class="seg active" data-tab="queue" type="button">Очередь <span class="seg-cnt" id="tabCntQueue">0</span></button>
+          <button class="seg" data-tab="releases" type="button">Релизы <span class="seg-cnt" id="tabCntRel">0</span></button>
+          <button class="seg" data-tab="runs" type="button">Сканы</button>
+          <button class="seg" data-tab="artists" type="button">Артисты</button>
+        </nav>
+        <input id="artistSearch" class="search-field" type="search" placeholder="Фильтр артистов..." autocomplete="off" hidden>
       </div>
-    </section>
 
-    <section class="kpi-grid">
-      <article class="card kpi">
-        <span class="kpi-label">Артистов в базе</span>
-        <strong class="kpi-value" id="kpiArtists">—</strong>
-        <span class="kpi-sub" id="kpiSeeded"></span>
-      </article>
-      <article class="card kpi">
-        <span class="kpi-label">Проверено релизов</span>
-        <strong class="kpi-value" id="kpiSeen">—</strong>
-        <span class="kpi-sub">в истории SQLite</span>
-      </article>
-      <article class="card kpi">
-        <span class="kpi-label">Добавлено треков</span>
-        <strong class="kpi-value" id="kpiTracks">—</strong>
-        <span class="kpi-sub" id="kpiRecentReleases"></span>
-      </article>
-      <article class="card kpi">
-        <span class="kpi-label">Пул аккаунтов</span>
-        <strong class="kpi-value" id="kpiReaders">—</strong>
-        <span class="kpi-sub" id="kpiReadersSub"></span>
-      </article>
-    </section>
-
-    <section class="card">
-      <div class="section-head">
-        <h2>Аккаунты API (квоты)</h2>
-        <span class="muted" id="cooldownSummary"></span>
+      <div id="panel-queue" class="tab-panel active panel">
+        <div class="panel-head">
+          <h2>Следующие в очереди сканирования</h2>
+          <span class="mono-meta" id="queueExplain">сортировка: старые первыми</span>
+        </div>
+        <div id="queueList" class="feed-list"></div>
       </div>
-      <div id="readersList" class="readers-grid"></div>
-    </section>
 
-    <section class="tabs-wrap">
-      <nav class="tabs" role="tablist">
-        <button class="tab active" data-tab="releases" type="button">Новые релизы</button>
-        <button class="tab" data-tab="runs" type="button">История сканов</button>
-        <button class="tab" data-tab="artists" type="button">Артисты</button>
-      </nav>
-
-      <div id="panel-releases" class="panel active card">
-        <div class="section-head">
+      <div id="panel-releases" class="tab-panel panel">
+        <div class="panel-head">
           <h2>Последние добавленные релизы</h2>
-          <span class="muted" id="releasesCount"></span>
+          <span class="mono-meta" id="releasesCount">—</span>
         </div>
-        <div class="table-wrap">
-          <table>
-            <thead>
-              <tr>
-                <th>Артист</th>
-                <th>Релиз</th>
-                <th>Тип</th>
-                <th>Выход</th>
-                <th>Треков</th>
-                <th>Добавлен</th>
-              </tr>
-            </thead>
-            <tbody id="releasesBody"></tbody>
-          </table>
-        </div>
+        <div id="releasesList" class="feed-list"></div>
       </div>
 
-      <div id="panel-runs" class="panel card">
-        <div class="section-head">
+      <div id="panel-runs" class="tab-panel panel">
+        <div class="panel-head">
           <h2>История запусков</h2>
-          <span class="muted" id="runsCount"></span>
+          <span class="mono-meta" id="runsCount">—</span>
         </div>
-        <div class="table-wrap">
-          <table>
-            <thead>
-              <tr>
-                <th>Время</th>
-                <th>Итог</th>
-                <th>Артистов</th>
-                <th>Релизов</th>
-                <th>Треков</th>
-                <th>429</th>
-                <th>Длит.</th>
-              </tr>
-            </thead>
-            <tbody id="runsBody"></tbody>
-          </table>
-        </div>
+        <div id="runsList" class="feed-list"></div>
       </div>
 
-      <div id="panel-artists" class="panel card">
-        <div class="section-head">
-          <h2>Отслеживаемые артисты</h2>
-          <input id="artistSearch" class="search-input" type="search" placeholder="Поиск артиста..." autocomplete="off">
+      <div id="panel-artists" class="tab-panel panel">
+        <div class="panel-head">
+          <h2>Все отслеживаемые артисты</h2>
+          <span class="mono-meta" id="artistsCount">—</span>
         </div>
-        <div class="table-wrap">
-          <table>
-            <thead>
-              <tr>
-                <th>Артист</th>
-                <th>Последний скан</th>
-                <th>Последний релиз</th>
-                <th>В истории</th>
-                <th>Добавлено</th>
-              </tr>
-            </thead>
-            <tbody id="artistsBody"></tbody>
-          </table>
-        </div>
+        <div id="artistsList" class="feed-list"></div>
       </div>
     </section>
 
     <footer class="footer">
-      <span>Данные каталога предоставлены Spotify.</span>
-      <span id="updatedAt"></span>
+      <span>Catalog data provided by Spotify.</span>
+      <span class="mono-meta" id="updatedAt">—</span>
     </footer>
   </div>
   <script src="/app.js" defer></script>
@@ -286,189 +294,654 @@ INDEX_HTML = """<!DOCTYPE html>
 
 STYLE_CSS = """*, *::before, *::after { box-sizing: border-box; }
 :root {
-  --bg: #0b0f14;
-  --surface: #121923;
-  --surface-2: #182230;
-  --border: rgba(255, 255, 255, 0.08);
-  --text: #eef3f8;
-  --muted: #8ea0b5;
-  --green: #1db954;
-  --green-soft: rgba(29, 185, 84, 0.16);
-  --amber: #f59e0b;
-  --amber-soft: rgba(245, 158, 11, 0.16);
-  --red: #ef4444;
-  --red-soft: rgba(239, 68, 68, 0.16);
-  --blue: #38bdf8;
-  --blue-soft: rgba(56, 189, 248, 0.16);
+  --bg: #07090b;
+  --panel: #0e1318;
+  --panel-2: #141b22;
+  --panel-hover: #19222c;
+  --hairline: rgba(255, 255, 255, 0.085);
+  --hairline-strong: rgba(255, 255, 255, 0.16);
+  --text: #f0f4f8;
+  --muted: #7f90a3;
+  --signal: #1ed760;
+  --signal-dim: rgba(30, 215, 96, 0.14);
+  --signal-glow: rgba(30, 215, 96, 0.35);
+  --amber: #ffb020;
+  --amber-dim: rgba(255, 176, 32, 0.15);
+  --red: #ff5460;
+  --red-dim: rgba(255, 84, 96, 0.16);
+  --cyan: #38d6ff;
+  --cyan-dim: rgba(56, 214, 255, 0.14);
+  --font-display: "Syne", "Space Grotesk", sans-serif;
+  --font-body: "Space Grotesk", -apple-system, BlinkMacSystemFont, sans-serif;
+  --font-mono: "JetBrains Mono", ui-monospace, SFMono-Regular, monospace;
 }
+
 html, body {
   margin: 0;
   padding: 0;
-  background: var(--bg);
+  min-height: 100%;
+  background: radial-gradient(1200px 600px at 12% -10%, rgba(30, 215, 96, 0.09), transparent 55%),
+              radial-gradient(900px 500px at 95% 0%, rgba(56, 214, 255, 0.06), transparent 50%),
+              var(--bg);
   color: var(--text);
-  font-family: -apple-system, BlinkMacSystemFont, "SF Pro Text", "Segoe UI", Roboto, sans-serif;
+  font-family: var(--font-body);
   -webkit-font-smoothing: antialiased;
 }
+
+.grain {
+  position: fixed;
+  inset: 0;
+  pointer-events: none;
+  z-index: 0;
+  opacity: 0.035;
+  background-image: radial-gradient(rgba(255, 255, 255, 0.6) 0.5px, transparent 0.5px);
+  background-size: 4px 4px;
+}
+
 .shell {
-  max-width: 1100px;
+  position: relative;
+  z-index: 1;
+  max-width: 1120px;
   margin: 0 auto;
-  padding: max(20px, env(safe-area-inset-top)) max(16px, env(safe-area-inset-right)) max(32px, env(safe-area-inset-bottom)) max(16px, env(safe-area-inset-left));
+  padding: max(18px, env(safe-area-inset-top))
+           max(16px, env(safe-area-inset-right))
+           max(34px, env(safe-area-inset-bottom))
+           max(16px, env(safe-area-inset-left));
   display: flex;
   flex-direction: column;
   gap: 16px;
 }
+
 .topbar {
   display: flex;
   justify-content: space-between;
   align-items: center;
   gap: 12px;
-  flex-wrap: wrap;
 }
-.brand { display: flex; align-items: center; gap: 12px; }
-.brand-icon { border-radius: 10px; flex-shrink: 0; }
-h1 { margin: 0; font-size: 1.3rem; letter-spacing: -0.02em; }
-h2 { margin: 0; font-size: 1rem; font-weight: 600; }
-.subtitle { margin: 2px 0 0; color: var(--muted); font-size: 0.85rem; }
-.top-actions { display: flex; gap: 8px; }
+
+.brand {
+  display: flex;
+  align-items: center;
+  gap: 13px;
+}
+
+.radar-orb {
+  position: relative;
+  width: 42px;
+  height: 42px;
+  border-radius: 13px;
+  background: var(--panel);
+  border: 1px solid var(--hairline-strong);
+  display: grid;
+  place-items: center;
+  overflow: hidden;
+  flex-shrink: 0;
+}
+
+.radar-sweep {
+  position: absolute;
+  inset: -6px;
+  background: conic-gradient(from 0deg, transparent 0deg, transparent 275deg, var(--signal-glow) 360deg);
+  opacity: 0.35;
+}
+
+.radar-orb.scanning .radar-sweep {
+  opacity: 0.95;
+  animation: sweep 2.2s linear infinite;
+}
+
+.radar-orb.warn .radar-sweep {
+  background: conic-gradient(from 0deg, transparent 0deg, transparent 275deg, rgba(255, 176, 32, 0.45) 360deg);
+}
+
+.radar-core {
+  position: relative;
+  width: 10px;
+  height: 10px;
+  border-radius: 50%;
+  background: var(--signal);
+  box-shadow: 0 0 12px var(--signal);
+}
+
+.radar-orb.warn .radar-core { background: var(--amber); box-shadow: 0 0 12px var(--amber); }
+.radar-orb.err .radar-core { background: var(--red); box-shadow: 0 0 12px var(--red); }
+
+@keyframes sweep {
+  to { transform: rotate(360deg); }
+}
+
+.eyebrow {
+  font-family: var(--font-mono);
+  font-size: 0.66rem;
+  letter-spacing: 0.14em;
+  color: var(--muted);
+}
+
+h1 {
+  margin: 1px 0 0;
+  font-family: var(--font-display);
+  font-size: 1.38rem;
+  font-weight: 800;
+  letter-spacing: -0.025em;
+  line-height: 1.1;
+}
+
+h2 {
+  margin: 0;
+  font-family: var(--font-display);
+  font-size: 1rem;
+  font-weight: 700;
+  letter-spacing: -0.015em;
+}
+
+.top-actions {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+
 .btn {
   display: inline-flex;
   align-items: center;
   justify-content: center;
-  min-height: 38px;
-  padding: 0 14px;
-  border-radius: 999px;
-  border: 1px solid var(--border);
+  min-height: 40px;
+  padding: 0 15px;
+  border-radius: 12px;
+  font-family: var(--font-body);
   font-size: 0.88rem;
   font-weight: 600;
   text-decoration: none;
   cursor: pointer;
+  border: 1px solid var(--hairline);
+  transition: transform 0.14s ease, background 0.16s ease, border-color 0.16s ease;
+}
+
+.btn:active { transform: scale(0.97); }
+
+.btn-signal {
+  background: var(--signal);
+  color: #041309;
+  border-color: transparent;
+  box-shadow: 0 6px 20px rgba(30, 215, 96, 0.22);
+}
+
+.btn-signal:hover { filter: brightness(1.06); }
+
+.btn-metal {
+  width: 40px;
+  padding: 0;
+  background: var(--panel);
   color: var(--text);
-  background: var(--surface);
+  font-size: 1.1rem;
 }
-.btn-primary { background: var(--green); color: #05140a; border-color: transparent; }
-.btn-ghost:hover { background: var(--surface-2); }
-.banner {
-  display: flex;
-  align-items: center;
-  gap: 12px;
-  padding: 13px 16px;
-  border-radius: 14px;
-  border: 1px solid var(--border);
-  background: var(--surface);
+
+.btn-metal:hover { background: var(--panel-2); border-color: var(--hairline-strong); }
+
+.panel {
+  background: linear-gradient(180deg, rgba(255, 255, 255, 0.02), transparent 60%), var(--panel);
+  border: 1px solid var(--hairline);
+  border-radius: 18px;
+  padding: 18px;
 }
-.banner-ok { background: var(--green-soft); border-color: rgba(29, 185, 84, 0.35); }
-.banner-warn { background: var(--amber-soft); border-color: rgba(245, 158, 11, 0.35); }
-.banner-err { background: var(--red-soft); border-color: rgba(239, 68, 68, 0.35); }
-.banner-run { background: var(--blue-soft); border-color: rgba(56, 189, 248, 0.35); }
-.dot { width: 10px; height: 10px; border-radius: 50%; background: var(--muted); flex-shrink: 0; }
-.banner-ok .dot { background: var(--green); }
-.banner-warn .dot { background: var(--amber); }
-.banner-err .dot { background: var(--red); }
-.banner-run .dot { background: var(--blue); }
-.banner-text { display: flex; flex-direction: column; gap: 2px; font-size: 0.9rem; }
-.banner-text span { color: var(--muted); font-size: 0.82rem; }
-.kpi-grid {
+
+.hero-deck {
   display: grid;
-  grid-template-columns: repeat(4, minmax(0, 1fr));
-  gap: 12px;
+  grid-template-columns: 1.55fr 1fr;
+  gap: 14px;
 }
-.card {
-  background: var(--surface);
-  border: 1px solid var(--border);
-  border-radius: 16px;
-  padding: 16px;
+
+.radar-deck {
+  display: flex;
+  flex-direction: column;
+  justify-content: space-between;
+  gap: 16px;
 }
-.kpi { display: flex; flex-direction: column; gap: 6px; }
-.kpi-label { color: var(--muted); font-size: 0.8rem; }
-.kpi-value { font-size: 1.65rem; letter-spacing: -0.03em; }
-.kpi-sub { color: var(--muted); font-size: 0.78rem; }
-.section-head {
+
+.deck-head {
   display: flex;
   justify-content: space-between;
   align-items: center;
-  gap: 12px;
-  margin-bottom: 12px;
+  gap: 10px;
   flex-wrap: wrap;
 }
-.muted { color: var(--muted); font-size: 0.82rem; }
-.readers-grid {
-  display: grid;
-  grid-template-columns: repeat(auto-fit, minmax(220px, 1fr));
-  gap: 10px;
+
+.status-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  padding: 5px 11px;
+  border-radius: 999px;
+  font-family: var(--font-mono);
+  font-size: 0.72rem;
+  font-weight: 600;
+  letter-spacing: 0.06em;
+  background: var(--panel-2);
+  border: 1px solid var(--hairline);
 }
-.reader-pill {
-  background: var(--surface-2);
-  border: 1px solid var(--border);
-  border-radius: 12px;
+
+.status-chip.ok { background: var(--signal-dim); color: #8ff5b0; border-color: rgba(30, 215, 96, 0.35); }
+.status-chip.run { background: var(--cyan-dim); color: #9ae8ff; border-color: rgba(56, 214, 255, 0.35); }
+.status-chip.warn { background: var(--amber-dim); color: #ffd479; border-color: rgba(255, 176, 32, 0.38); }
+.status-chip.err { background: var(--red-dim); color: #ff9ea5; border-color: rgba(255, 84, 96, 0.4); }
+
+.led {
+  width: 8px;
+  height: 8px;
+  border-radius: 50%;
+  background: currentColor;
+  box-shadow: 0 0 8px currentColor;
+}
+
+.mono-meta {
+  font-family: var(--font-mono);
+  font-size: 0.74rem;
+  color: var(--muted);
+}
+
+.queue-hero {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 16px;
+  flex-wrap: wrap;
+}
+
+.queue-figure {
+  display: flex;
+  align-items: baseline;
+  gap: 6px;
+  font-family: var(--font-mono);
+  font-variant-numeric: tabular-nums;
+}
+
+.big-num {
+  font-family: var(--font-display);
+  font-size: clamp(2.1rem, 5vw, 2.9rem);
+  font-weight: 800;
+  letter-spacing: -0.04em;
+  line-height: 1;
+}
+
+.big-denom {
+  font-size: 1.05rem;
+  color: var(--muted);
+}
+
+.queue-caption {
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+  text-align: right;
+  margin-left: auto;
+}
+
+.queue-caption strong {
+  font-size: 0.98rem;
+  font-weight: 600;
+}
+
+.queue-caption span {
+  font-size: 0.82rem;
+  color: var(--muted);
+}
+
+.led-meter {
+  display: grid;
+  grid-template-columns: repeat(24, minmax(0, 1fr));
+  gap: 5px;
+  height: 18px;
+}
+
+.led-seg {
+  border-radius: 4px;
+  background: rgba(255, 255, 255, 0.06);
+  border: 1px solid rgba(255, 255, 255, 0.04);
+  transition: background 0.25s ease, box-shadow 0.25s ease;
+}
+
+.led-seg.lit {
+  background: var(--signal);
+  box-shadow: 0 0 10px rgba(30, 215, 96, 0.45);
+}
+
+.led-seg.lit.warn {
+  background: var(--amber);
+  box-shadow: 0 0 10px rgba(255, 176, 32, 0.45);
+}
+
+.led-seg.active {
+  background: var(--cyan);
+  box-shadow: 0 0 12px rgba(56, 214, 255, 0.65);
+  animation: pulseSeg 1.2s ease-in-out infinite;
+}
+
+@keyframes pulseSeg {
+  0%, 100% { opacity: 1; }
+  50% { opacity: 0.35; }
+}
+
+.deck-foot {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  gap: 10px;
+  padding-top: 10px;
+  border-top: 1px solid var(--hairline);
+  flex-wrap: wrap;
+}
+
+.live-ticker {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+}
+
+.ticker-tag {
+  font-family: var(--font-mono);
+  font-size: 0.66rem;
+  font-weight: 700;
+  letter-spacing: 0.08em;
+  padding: 2px 7px;
+  border-radius: 6px;
+  background: var(--panel-2);
+  color: var(--signal);
+  border: 1px solid var(--hairline);
+  flex-shrink: 0;
+}
+
+.ticker-text {
+  font-size: 0.84rem;
+  color: var(--text);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.rack-panel {
+  display: flex;
+  flex-direction: column;
+  justify-content: space-between;
+  gap: 12px;
+}
+
+.panel-title {
+  font-family: var(--font-mono);
+  font-size: 0.72rem;
+  font-weight: 700;
+  letter-spacing: 0.12em;
+  color: var(--muted);
+}
+
+.channels {
+  display: flex;
+  flex-direction: column;
+  gap: 9px;
+}
+
+.channel-row {
+  background: var(--panel-2);
+  border: 1px solid var(--hairline);
+  border-radius: 13px;
   padding: 11px 13px;
   display: flex;
   justify-content: space-between;
   align-items: center;
-  gap: 8px;
+  gap: 10px;
 }
-.reader-name { font-weight: 600; font-size: 0.88rem; }
-.reader-role { color: var(--muted); font-size: 0.76rem; }
-.badge {
-  display: inline-block;
-  padding: 3px 9px;
-  border-radius: 999px;
-  font-size: 0.74rem;
-  font-weight: 600;
-  white-space: nowrap;
-}
-.badge-ok { background: var(--green-soft); color: #6ee794; }
-.badge-warn { background: var(--amber-soft); color: #fcd34d; }
-.badge-err { background: var(--red-soft); color: #fca5a5; }
-.badge-info { background: var(--blue-soft); color: #7dd3fc; }
-.tabs {
+
+.ch-left { display: flex; flex-direction: column; gap: 2px; min-width: 0; }
+.ch-name { font-family: var(--font-mono); font-size: 0.82rem; font-weight: 600; }
+.ch-role { font-size: 0.74rem; color: var(--muted); }
+
+.rack-foot {
   display: flex;
+  justify-content: space-between;
   gap: 8px;
-  margin-bottom: 12px;
+  padding-top: 8px;
+  border-top: 1px solid var(--hairline);
+  flex-wrap: wrap;
+}
+
+.metrics-strip {
+  display: grid;
+  grid-template-columns: repeat(4, minmax(0, 1fr));
+  gap: 12px;
+}
+
+.metric-card {
+  padding: 15px 16px;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.metric-label {
+  font-family: var(--font-mono);
+  font-size: 0.67rem;
+  letter-spacing: 0.1em;
+  color: var(--muted);
+}
+
+.metric-val {
+  font-family: var(--font-display);
+  font-size: 1.75rem;
+  font-weight: 800;
+  letter-spacing: -0.03em;
+  font-variant-numeric: tabular-nums;
+}
+
+.metric-val.accent { color: var(--signal); }
+.metric-sub { font-size: 0.76rem; color: var(--muted); }
+
+.console-section {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+}
+
+.console-bar {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  gap: 10px;
+  flex-wrap: wrap;
+}
+
+.segmented {
+  display: inline-flex;
+  background: var(--panel);
+  border: 1px solid var(--hairline);
+  border-radius: 14px;
+  padding: 4px;
+  gap: 4px;
+  max-width: 100%;
   overflow-x: auto;
 }
-.tab {
-  background: var(--surface);
+
+.seg {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  background: transparent;
   color: var(--muted);
-  border: 1px solid var(--border);
-  border-radius: 999px;
-  padding: 8px 14px;
-  font-size: 0.88rem;
+  border: none;
+  border-radius: 10px;
+  padding: 8px 13px;
+  font-family: var(--font-body);
+  font-size: 0.85rem;
   font-weight: 600;
   cursor: pointer;
   white-space: nowrap;
+  transition: background 0.15s ease, color 0.15s ease;
 }
-.tab.active { background: var(--surface-2); color: var(--text); border-color: rgba(29, 185, 84, 0.5); }
-.panel { display: none; }
-.panel.active { display: block; }
-.search-input {
-  background: var(--surface-2);
-  border: 1px solid var(--border);
+
+.seg.active {
+  background: var(--panel-2);
   color: var(--text);
-  border-radius: 10px;
-  padding: 8px 12px;
-  font-size: 0.88rem;
-  min-width: 200px;
+  box-shadow: inset 0 0 0 1px var(--hairline-strong);
 }
-.table-wrap { overflow-x: auto; -webkit-overflow-scrolling: touch; }
-table { width: 100%; border-collapse: collapse; font-size: 0.86rem; }
-th, td { text-align: left; padding: 10px 8px; border-bottom: 1px solid var(--border); }
-th { color: var(--muted); font-weight: 600; font-size: 0.78rem; text-transform: uppercase; letter-spacing: 0.03em; }
-tr:last-child td { border-bottom: none; }
-a.sp-link { color: #86efac; text-decoration: none; }
-a.sp-link:hover { text-decoration: underline; }
-.empty { color: var(--muted); text-align: center; padding: 20px 8px; }
+
+.seg-cnt {
+  font-family: var(--font-mono);
+  font-size: 0.7rem;
+  padding: 1px 6px;
+  border-radius: 999px;
+  background: rgba(255, 255, 255, 0.07);
+  color: var(--text);
+}
+
+.search-field {
+  background: var(--panel);
+  border: 1px solid var(--hairline);
+  color: var(--text);
+  border-radius: 12px;
+  padding: 9px 13px;
+  font-family: var(--font-body);
+  font-size: 0.86rem;
+  min-width: 220px;
+}
+
+.search-field:focus {
+  outline: none;
+  border-color: var(--signal);
+}
+
+.tab-panel { display: none; }
+.tab-panel.active { display: block; }
+
+.panel-head {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  gap: 10px;
+  margin-bottom: 12px;
+  flex-wrap: wrap;
+}
+
+.feed-list {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.feed-row {
+  display: grid;
+  grid-template-columns: minmax(0, 1.4fr) minmax(0, 1fr) auto;
+  align-items: center;
+  gap: 12px;
+  padding: 12px 14px;
+  border-radius: 13px;
+  background: var(--panel-2);
+  border: 1px solid var(--hairline);
+  transition: background 0.15s ease, border-color 0.15s ease;
+}
+
+.feed-row:hover {
+  background: var(--panel-hover);
+  border-color: var(--hairline-strong);
+}
+
+.row-main {
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+  min-width: 0;
+}
+
+.row-title {
+  font-weight: 600;
+  font-size: 0.92rem;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.row-sub {
+  font-size: 0.78rem;
+  color: var(--muted);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.row-mid {
+  font-family: var(--font-mono);
+  font-size: 0.76rem;
+  color: var(--muted);
+}
+
+.row-right {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  justify-content: flex-end;
+}
+
+a.sp-link {
+  color: var(--text);
+  text-decoration: none;
+  border-bottom: 1px solid rgba(30, 215, 96, 0.35);
+}
+
+a.sp-link:hover {
+  color: var(--signal);
+  border-bottom-color: var(--signal);
+}
+
+.badge {
+  display: inline-flex;
+  align-items: center;
+  padding: 3px 9px;
+  border-radius: 999px;
+  font-family: var(--font-mono);
+  font-size: 0.7rem;
+  font-weight: 600;
+  white-space: nowrap;
+}
+
+.badge-ok { background: var(--signal-dim); color: #8ff5b0; }
+.badge-warn { background: var(--amber-dim); color: #ffd479; }
+.badge-err { background: var(--red-dim); color: #ff9ea5; }
+.badge-info { background: var(--cyan-dim); color: #9ae8ff; }
+.badge-muted { background: rgba(255, 255, 255, 0.07); color: var(--muted); }
+
+.empty {
+  text-align: center;
+  padding: 26px 12px;
+  color: var(--muted);
+  font-size: 0.88rem;
+}
+
 .footer {
   display: flex;
   justify-content: space-between;
-  gap: 12px;
+  align-items: center;
+  gap: 10px;
   flex-wrap: wrap;
   color: var(--muted);
-  font-size: 0.78rem;
+  font-size: 0.75rem;
   padding-top: 4px;
 }
-@media (max-width: 760px) {
-  .kpi-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); }
-  .search-input { width: 100%; min-width: 0; }
+
+@media (max-width: 820px) {
+  .hero-deck { grid-template-columns: 1fr; }
+  .metrics-strip { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+  .queue-caption { text-align: left; margin-left: 0; }
+}
+
+@media (max-width: 600px) {
+  .feed-row {
+    grid-template-columns: 1fr auto;
+    row-gap: 6px;
+  }
+  .row-mid {
+    grid-column: 1 / -1;
+    font-size: 0.73rem;
+  }
+  .search-field { width: 100%; min-width: 0; }
+  .segmented { width: 100%; justify-content: space-between; }
+  .seg { flex: 1; justify-content: center; padding: 8px 8px; font-size: 0.8rem; }
 }
 """.encode("utf-8")
 
@@ -476,7 +949,20 @@ APP_JS = """(function () {
   "use strict";
 
   const SPOTIFY_ID_RE = /^[A-Za-z0-9]{22}$/;
+  const SEGMENTS = 24;
   let cachedArtists = [];
+  let pollTimer = null;
+  let currentPollMs = 30000;
+
+  function initMeter() {
+    const meter = document.getElementById("ledMeter");
+    if (!meter || meter.childElementCount > 0) return;
+    for (let i = 0; i < SEGMENTS; i += 1) {
+      const seg = document.createElement("span");
+      seg.className = "led-seg";
+      meter.appendChild(seg);
+    }
+  }
 
   function fmtDateTime(ts) {
     if (!ts || ts <= 0) return "—";
@@ -490,6 +976,15 @@ APP_JS = """(function () {
     } catch (_) {
       return "—";
     }
+  }
+
+  function fmtAgo(ts) {
+    if (!ts || ts <= 0) return "не проверялся";
+    const diff = Math.max(0, Math.floor(Date.now() / 1000 - ts));
+    if (diff < 60) return "только что";
+    if (diff < 3600) return Math.floor(diff / 60) + "м назад";
+    if (diff < 86400) return Math.floor(diff / 3600) + "ч назад";
+    return Math.floor(diff / 86400) + "д назад";
   }
 
   function fmtDuration(sec) {
@@ -534,39 +1029,118 @@ APP_JS = """(function () {
     return makeBadge(o, "err");
   }
 
-  function renderBanner(data) {
-    const banner = document.getElementById("statusBanner");
-    const title = document.getElementById("statusTitle");
-    const detail = document.getElementById("statusDetail");
+  function renderMeter(ratio, isRunning, isWarn) {
+    initMeter();
+    const clamped = Math.max(0, Math.min(1, ratio));
+    const litCount = Math.round(clamped * SEGMENTS);
+    const meter = document.getElementById("ledMeter");
+    meter.setAttribute("aria-valuenow", String(Math.round(clamped * 100)));
+    const segs = meter.children;
+    for (let i = 0; i < segs.length; i += 1) {
+      segs[i].className = "led-seg";
+      if (i < litCount) {
+        segs[i].classList.add("lit");
+        if (isWarn) segs[i].classList.add("warn");
+      } else if (isRunning && i === litCount) {
+        segs[i].classList.add("active");
+      }
+    }
+  }
+
+  function renderHero(data) {
     const health = data.health || {};
+    const queue = data.queue || {};
+    const progress = health.scan_progress || null;
     const status = String(health.last_scan_status || "initializing").toLowerCase();
     const nowSec = Date.now() / 1000;
 
-    banner.className = "banner";
-    if (status === "ok") {
-      banner.classList.add("banner-ok");
-      title.textContent = "Бот работает штатно";
-      detail.textContent = "Последний успешный скан: " + fmtDateTime(health.last_success_ts);
-    } else if (status === "running") {
-      banner.classList.add("banner-run");
-      title.textContent = "Идёт сканирование...";
-      detail.textContent = "Обновление пульса: " + fmtDateTime(health.heartbeat_ts);
+    const orb = document.getElementById("radarOrb");
+    const chip = document.getElementById("statusChip");
+    const label = document.getElementById("statusLabel");
+    const bigNum = document.getElementById("queueBigNum");
+    const bigDenom = document.getElementById("queueBigDenom");
+    const headline = document.getElementById("queueHeadline");
+    const subline = document.getElementById("queueSubline");
+    const tickerTag = document.getElementById("tickerTag");
+    const tickerText = document.getElementById("tickerText");
+    const countdown = document.getElementById("nextScanCountdown");
+
+    orb.className = "radar-orb";
+    chip.className = "status-chip";
+
+    const totalArtists = queue.artists_total || 0;
+    const freshArtists = queue.artists_fresh || 0;
+    const dueArtists = queue.artists_due || 0;
+
+    if (status === "running") {
+      orb.classList.add("scanning");
+      chip.classList.add("run");
+      label.textContent = "СКАНИРОВАНИЕ";
+      const done = progress && progress.total > 0 ? progress.done : freshArtists;
+      const tot = progress && progress.total > 0 ? progress.total : totalArtists;
+      const rem = Math.max(0, tot - done);
+      bigNum.textContent = String(done);
+      bigDenom.textContent = "/ " + tot;
+      headline.textContent = "Осталось проверить: " + rem + " арт.";
+      subline.textContent = progress
+        ? "В этом проходе: +" + (progress.new_releases || 0) + " рел. / +" + (progress.tracks_added || 0) + " треков"
+        : "Обрабатываем очередь артистов...";
+      tickerTag.textContent = "В РАБОТЕ";
+      tickerText.textContent = (progress && progress.current_artist)
+        ? progress.current_artist
+        : "Загружаем список подписок...";
+      countdown.textContent = "LIVE · 5s";
+      renderMeter(tot > 0 ? done / tot : 0.15, true, false);
     } else if (status === "rate_limited") {
-      banner.classList.add("banner-warn");
-      title.textContent = "Пауза по лимиту Spotify (429)";
-      const rem = (health.blocked_until || 0) - nowSec;
-      detail.textContent = rem > 0
-        ? "Возобновление через " + fmtDuration(rem) + " · " + (health.last_error || "")
-        : (health.last_error || "Ожидает следующего окна сканирования");
-    } else if (status === "initializing") {
-      banner.classList.add("banner-run");
-      title.textContent = "Инициализация базы данных...";
-      detail.textContent = "Первый скан ещё не завершён";
+      orb.classList.add("warn");
+      chip.classList.add("warn");
+      label.textContent = "ПАУЗА 429";
+      const remSec = (health.blocked_until || 0) - nowSec;
+      bigNum.textContent = String(freshArtists);
+      bigDenom.textContent = "/ " + totalArtists;
+      headline.textContent = dueArtists > 0
+        ? "В очереди ждут: " + dueArtists + " арт."
+        : "Все артисты обновлены";
+      subline.textContent = remSec > 0
+        ? "Возобновление через " + fmtDuration(remSec)
+        : (health.last_error || "Ожидает следующего окна");
+      tickerTag.textContent = "ЛИМИТ";
+      tickerText.textContent = health.last_error || "Spotify 429 cooldown";
+      countdown.textContent = remSec > 0 ? "до старта " + fmtDuration(remSec) : "готов к запуску";
+      renderMeter(totalArtists > 0 ? freshArtists / totalArtists : 0, false, true);
+    } else if (status === "ok") {
+      chip.classList.add("ok");
+      label.textContent = "ГОТОВ · ONLINE";
+      bigNum.textContent = String(freshArtists);
+      bigDenom.textContent = "/ " + totalArtists;
+      headline.textContent = dueArtists === 0
+        ? "Очередь пуста — всё актуально"
+        : "В очереди на след. скан: " + dueArtists + " арт.";
+      subline.textContent = "Последний полный скан: " + fmtDateTime(health.last_success_ts);
+      tickerTag.textContent = "РАСПИСАНИЕ";
+      tickerText.textContent = "Автоскан каждый день в " + (health.run_time || "04:15") + " (Kyiv)";
+      countdown.textContent = "окно " + (queue.scan_interval_hours || 20) + "ч";
+      renderMeter(totalArtists > 0 ? freshArtists / totalArtists : 1, false, false);
     } else {
-      banner.classList.add("banner-err");
-      title.textContent = "Требуется внимание (" + status + ")";
-      detail.textContent = health.last_error || "Проверьте логи контейнера";
+      orb.classList.add("err");
+      chip.classList.add("err");
+      label.textContent = status.toUpperCase();
+      bigNum.textContent = String(freshArtists);
+      bigDenom.textContent = "/ " + totalArtists;
+      headline.textContent = "Требуется внимание";
+      subline.textContent = health.last_error || "Проверьте логи контейнера";
+      tickerTag.textContent = "ОШИБКА";
+      tickerText.textContent = health.last_error || "—";
+      countdown.textContent = "—";
+      renderMeter(0, false, true);
     }
+
+    document.getElementById("scheduleMeta").textContent =
+      (health.run_time || "04:15") + " · " + (health.market || "UA");
+    document.getElementById("appearsOnMeta").textContent =
+      "appears_on: раз в " + (queue.appears_on_interval_days || 3) + " дн.";
+    document.getElementById("lastSuccessMeta").textContent =
+      "успех: " + fmtDateTime(health.last_success_ts);
   }
 
   function renderReaders(readers) {
@@ -575,132 +1149,184 @@ APP_JS = """(function () {
     const nowSec = Date.now() / 1000;
     let activeCount = 0;
 
-    (readers || []).forEach(function (r) {
-      const pill = document.createElement("div");
-      pill.className = "reader-pill";
+    (readers || []).forEach(function (r, idx) {
+      const row = document.createElement("div");
+      row.className = "channel-row";
 
       const left = document.createElement("div");
+      left.className = "ch-left";
       const name = document.createElement("div");
-      name.className = "reader-name";
-      name.textContent = r.label || r.slot_id;
+      name.className = "ch-name";
+      name.textContent = "CH-0" + (idx + 1) + " · " + (r.label || r.slot_id);
       const role = document.createElement("div");
-      role.className = "reader-role";
-      role.textContent = r.role === "primary" ? "Основной OAuth + запись" : "Каталог (Client Credentials)";
+      role.className = "ch-role";
+      role.textContent = r.role === "primary" ? "OAuth + запись плейлиста" : "Каталог (Client Credentials)";
       left.appendChild(name);
       left.appendChild(role);
 
       const rem = (r.blocked_until || 0) - nowSec;
       let badge;
       if (rem > 0) {
-        badge = makeBadge("Пауза " + fmtDuration(rem), "warn");
+        badge = makeBadge("429 · " + fmtDuration(rem), "warn");
       } else {
         activeCount += 1;
-        badge = makeBadge("Активен", "ok");
+        badge = makeBadge("ONLINE", "ok");
       }
 
-      pill.appendChild(left);
-      pill.appendChild(badge);
-      wrap.appendChild(pill);
+      row.appendChild(left);
+      row.appendChild(badge);
+      wrap.appendChild(row);
     });
 
     const total = (readers || []).length;
-    document.getElementById("kpiReaders").textContent = activeCount + " / " + total;
-    document.getElementById("kpiReadersSub").textContent =
-      activeCount === total ? "все ключи готовы" : "часть на паузе 429";
+    document.getElementById("readersRatio").textContent = activeCount + " / " + total + " активны";
+  }
+
+  function renderQueue(queue) {
+    const wrap = document.getElementById("queueList");
+    wrap.textContent = "";
+    const nextUp = (queue && queue.next_up) || [];
+    const due = (queue && queue.artists_due) || 0;
+    document.getElementById("tabCntQueue").textContent = String(due);
+
+    if (!nextUp.length) {
+      const div = document.createElement("div");
+      div.className = "empty";
+      div.textContent = "База артистов пока пуста";
+      wrap.appendChild(div);
+      return;
+    }
+
+    nextUp.forEach(function (a, idx) {
+      const row = document.createElement("div");
+      row.className = "feed-row";
+
+      const main = document.createElement("div");
+      main.className = "row-main";
+      const title = document.createElement("div");
+      title.className = "row-title";
+      title.appendChild(document.createTextNode("#" + (idx + 1) + "  "));
+      title.appendChild(makeSpotifyLink("artist", a.artist_id, a.artist_name || a.artist_id));
+      const sub = document.createElement("div");
+      sub.className = "row-sub";
+      sub.textContent = "Последний скан: " + fmtAgo(a.last_scanned_at) + " (" + fmtDateTime(a.last_scanned_at) + ")";
+      main.appendChild(title);
+      main.appendChild(sub);
+
+      const mid = document.createElement("div");
+      mid.className = "row-mid";
+      mid.textContent = !a.is_fully_seeded ? "полная загрузка" : "мониторинг";
+
+      const right = document.createElement("div");
+      right.className = "row-right";
+      right.appendChild(
+        a.is_due ? makeBadge("В ОЧЕРЕДИ", "info") : makeBadge("АКТУАЛЕН", "ok")
+      );
+
+      row.appendChild(main);
+      row.appendChild(mid);
+      row.appendChild(right);
+      wrap.appendChild(row);
+    });
   }
 
   function renderReleases(releases) {
-    const tbody = document.getElementById("releasesBody");
-    tbody.textContent = "";
+    const wrap = document.getElementById("releasesList");
+    wrap.textContent = "";
     const list = releases || [];
-    document.getElementById("releasesCount").textContent = list.length + " записей";
+    document.getElementById("tabCntRel").textContent = String(list.length);
+    document.getElementById("releasesCount").textContent = list.length + " последних";
 
     if (!list.length) {
-      const tr = document.createElement("tr");
-      const td = document.createElement("td");
-      td.colSpan = 6;
-      td.className = "empty";
-      td.textContent = "Пока нет добавленных релизов";
-      tr.appendChild(td);
-      tbody.appendChild(tr);
+      const div = document.createElement("div");
+      div.className = "empty";
+      div.textContent = "Пока нет добавленных релизов";
+      wrap.appendChild(div);
       return;
     }
 
     list.forEach(function (rel) {
-      const tr = document.createElement("tr");
+      const row = document.createElement("div");
+      row.className = "feed-row";
 
-      const tdArtist = document.createElement("td");
-      tdArtist.appendChild(makeSpotifyLink("artist", rel.artist_id, rel.artist_name || rel.artist_id));
-      tr.appendChild(tdArtist);
+      const main = document.createElement("div");
+      main.className = "row-main";
+      const title = document.createElement("div");
+      title.className = "row-title";
+      title.appendChild(makeSpotifyLink("album", rel.release_id, rel.release_name || rel.release_id));
+      const sub = document.createElement("div");
+      sub.className = "row-sub";
+      sub.appendChild(makeSpotifyLink("artist", rel.artist_id, rel.artist_name || rel.artist_id));
+      sub.appendChild(document.createTextNode(" · выход " + (rel.release_date || "—")));
+      main.appendChild(title);
+      main.appendChild(sub);
 
-      const tdRel = document.createElement("td");
-      tdRel.appendChild(makeSpotifyLink("album", rel.release_id, rel.release_name || rel.release_id));
-      tr.appendChild(tdRel);
+      const mid = document.createElement("div");
+      mid.className = "row-mid";
+      mid.textContent = "добавлен " + fmtDateTime(rel.added_at);
 
-      const tdGroup = document.createElement("td");
-      tdGroup.appendChild(makeBadge(rel.source_group || "release", "info"));
-      tr.appendChild(tdGroup);
+      const right = document.createElement("div");
+      right.className = "row-right";
+      right.appendChild(makeBadge(rel.source_group || "release", "muted"));
+      right.appendChild(makeBadge("+" + (rel.track_count || 0) + " тр.", "ok"));
 
-      const tdDate = document.createElement("td");
-      tdDate.textContent = rel.release_date || "—";
-      tr.appendChild(tdDate);
-
-      const tdCnt = document.createElement("td");
-      tdCnt.textContent = String(rel.track_count || 0);
-      tr.appendChild(tdCnt);
-
-      const tdAdded = document.createElement("td");
-      tdAdded.textContent = fmtDateTime(rel.added_at);
-      tr.appendChild(tdAdded);
-
-      tbody.appendChild(tr);
+      row.appendChild(main);
+      row.appendChild(mid);
+      row.appendChild(right);
+      wrap.appendChild(row);
     });
   }
 
   function renderRuns(runs) {
-    const tbody = document.getElementById("runsBody");
-    tbody.textContent = "";
+    const wrap = document.getElementById("runsList");
+    wrap.textContent = "";
     const list = runs || [];
     document.getElementById("runsCount").textContent = "последние " + list.length;
 
     if (!list.length) {
-      const tr = document.createElement("tr");
-      const td = document.createElement("td");
-      td.colSpan = 7;
-      td.className = "empty";
-      td.textContent = "История запусков появится после следующего скана";
-      tr.appendChild(td);
-      tbody.appendChild(tr);
+      const div = document.createElement("div");
+      div.className = "empty";
+      div.textContent = "История появится после завершения текущего скана";
+      wrap.appendChild(div);
       return;
     }
 
     list.forEach(function (run) {
-      const tr = document.createElement("tr");
-      const cells = [
-        fmtDateTime(run.started_at),
-        null,
-        (run.artists_checked || 0) + " / " + (run.artists_total || 0),
-        String(run.new_releases || 0),
-        String(run.tracks_added || 0),
-        String(run.rate_limits_429 || 0),
-        fmtDuration(run.duration_sec),
-      ];
-      cells.forEach(function (val, idx) {
-        const td = document.createElement("td");
-        if (idx === 1) {
-          td.appendChild(outcomeBadge(run.outcome));
-        } else {
-          td.textContent = val;
-        }
-        tr.appendChild(td);
-      });
-      tbody.appendChild(tr);
+      const row = document.createElement("div");
+      row.className = "feed-row";
+
+      const main = document.createElement("div");
+      main.className = "row-main";
+      const title = document.createElement("div");
+      title.className = "row-title";
+      title.textContent = fmtDateTime(run.started_at) + " · " + fmtDuration(run.duration_sec);
+      const sub = document.createElement("div");
+      sub.className = "row-sub";
+      sub.textContent =
+        "Артистов: " + (run.artists_checked || 0) + "/" + (run.artists_total || 0) +
+        " · Новых релизов: " + (run.new_releases || 0) +
+        " · Треков: +" + (run.tracks_added || 0);
+      main.appendChild(title);
+      main.appendChild(sub);
+
+      const mid = document.createElement("div");
+      mid.className = "row-mid";
+      mid.textContent = "429: " + (run.rate_limits_429 || 0) + " · err: " + (run.errors || 0);
+
+      const right = document.createElement("div");
+      right.className = "row-right";
+      right.appendChild(outcomeBadge(run.outcome));
+
+      row.appendChild(main);
+      row.appendChild(mid);
+      row.appendChild(right);
+      wrap.appendChild(row);
     });
   }
 
   function renderArtists(filterText) {
-    const tbody = document.getElementById("artistsBody");
-    tbody.textContent = "";
+    const wrap = document.getElementById("artistsList");
+    wrap.textContent = "";
     const q = String(filterText || "").trim().toLowerCase();
     const list = q
       ? cachedArtists.filter(function (a) {
@@ -708,42 +1334,57 @@ APP_JS = """(function () {
         })
       : cachedArtists;
 
+    document.getElementById("artistsCount").textContent = list.length + " из " + cachedArtists.length;
+
     if (!list.length) {
-      const tr = document.createElement("tr");
-      const td = document.createElement("td");
-      td.colSpan = 5;
-      td.className = "empty";
-      td.textContent = "Ничего не найдено";
-      tr.appendChild(td);
-      tbody.appendChild(tr);
+      const div = document.createElement("div");
+      div.className = "empty";
+      div.textContent = "Ничего не найдено";
+      wrap.appendChild(div);
       return;
     }
 
     list.forEach(function (a) {
-      const tr = document.createElement("tr");
+      const row = document.createElement("div");
+      row.className = "feed-row";
 
-      const tdName = document.createElement("td");
-      tdName.appendChild(makeSpotifyLink("artist", a.artist_id, a.artist_name || a.artist_id));
-      tr.appendChild(tdName);
+      const main = document.createElement("div");
+      main.className = "row-main";
+      const title = document.createElement("div");
+      title.className = "row-title";
+      title.appendChild(makeSpotifyLink("artist", a.artist_id, a.artist_name || a.artist_id));
+      const sub = document.createElement("div");
+      sub.className = "row-sub";
+      const base = a.baseline_date && a.baseline_date !== "0000-00-00" ? a.baseline_date : "—";
+      sub.textContent = "Скан: " + fmtAgo(a.last_scanned_at) + " · послед. релиз: " + base;
+      main.appendChild(title);
+      main.appendChild(sub);
 
-      const tdScan = document.createElement("td");
-      tdScan.textContent = fmtDateTime(a.last_scanned_at);
-      tr.appendChild(tdScan);
+      const mid = document.createElement("div");
+      mid.className = "row-mid";
+      mid.textContent = "релизов в базе: " + (a.seen_count || 0);
 
-      const tdBase = document.createElement("td");
-      tdBase.textContent = a.baseline_date && a.baseline_date !== "0000-00-00" ? a.baseline_date : "—";
-      tr.appendChild(tdBase);
+      const right = document.createElement("div");
+      right.className = "row-right";
+      if ((a.added_count || 0) > 0) {
+        right.appendChild(makeBadge("+" + a.added_count + " тр.", "ok"));
+      } else {
+        right.appendChild(makeBadge("0 тр.", "muted"));
+      }
 
-      const tdSeen = document.createElement("td");
-      tdSeen.textContent = String(a.seen_count || 0);
-      tr.appendChild(tdSeen);
-
-      const tdAdded = document.createElement("td");
-      tdAdded.textContent = String(a.added_count || 0);
-      tr.appendChild(tdAdded);
-
-      tbody.appendChild(tr);
+      row.appendChild(main);
+      row.appendChild(mid);
+      row.appendChild(right);
+      wrap.appendChild(row);
     });
+  }
+
+  function scheduleNextPoll(isRunning) {
+    const desired = isRunning ? 5000 : 30000;
+    if (pollTimer && currentPollMs === desired) return;
+    if (pollTimer) clearInterval(pollTimer);
+    currentPollMs = desired;
+    pollTimer = setInterval(loadStats, currentPollMs);
   }
 
   async function loadStats() {
@@ -753,10 +1394,8 @@ APP_JS = """(function () {
       const data = await resp.json();
 
       const summary = data.summary || {};
+      const queue = data.queue || {};
       const health = data.health || {};
-
-      document.getElementById("scheduleMeta").textContent =
-        "Ежедневный скан в " + (health.run_time || "04:15") + " · рынок " + (health.market || "—");
 
       const pl = document.getElementById("playlistLink");
       if (summary.playlist_url) {
@@ -768,35 +1407,42 @@ APP_JS = """(function () {
 
       document.getElementById("kpiArtists").textContent = String(summary.artists_total || 0);
       document.getElementById("kpiSeeded").textContent =
-        "полностью просканированы: " + (summary.artists_seeded || 0);
+        "проиндексировано: " + (summary.artists_seeded || 0);
+      document.getElementById("kpiDue").textContent = String(queue.artists_due || 0);
+      document.getElementById("kpiFreshSub").textContent =
+        "актуальны: " + (queue.artists_fresh || 0) + " из " + (queue.artists_total || 0);
       document.getElementById("kpiSeen").textContent = String(summary.seen_releases_total || 0);
       document.getElementById("kpiTracks").textContent = String(summary.added_tracks_total || 0);
       document.getElementById("kpiRecentReleases").textContent =
-        "релизов в списке: " + ((data.recent_releases || []).length);
+        "релизов добавлено: " + ((data.recent_releases || []).length);
 
-      renderBanner(data);
+      renderHero(data);
       renderReaders(data.readers);
+      renderQueue(queue);
       renderReleases(data.recent_releases);
       renderRuns(data.recent_runs);
       cachedArtists = data.artists || [];
       renderArtists(document.getElementById("artistSearch").value);
-      document.getElementById("updatedAt").textContent = "Обновлено: " + fmtDateTime(Date.now() / 1000);
+      document.getElementById("updatedAt").textContent = "sync " + fmtDateTime(Date.now() / 1000);
+
+      scheduleNextPoll(String(health.last_scan_status || "").toLowerCase() === "running");
     } catch (err) {
-      const banner = document.getElementById("statusBanner");
-      banner.className = "banner banner-err";
-      document.getElementById("statusTitle").textContent = "Ошибка загрузки статистики";
-      document.getElementById("statusDetail").textContent = String(err);
+      document.getElementById("statusLabel").textContent = "OFFLINE";
+      document.getElementById("queueHeadline").textContent = "Нет связи с API";
+      document.getElementById("queueSubline").textContent = String(err);
     }
   }
 
-  document.querySelectorAll(".tab").forEach(function (btn) {
+  document.querySelectorAll(".seg").forEach(function (btn) {
     btn.addEventListener("click", function () {
       const target = btn.getAttribute("data-tab");
-      document.querySelectorAll(".tab").forEach(function (b) { b.classList.remove("active"); });
-      document.querySelectorAll(".panel").forEach(function (p) { p.classList.remove("active"); });
+      document.querySelectorAll(".seg").forEach(function (b) { b.classList.remove("active"); });
+      document.querySelectorAll(".tab-panel").forEach(function (p) { p.classList.remove("active"); });
       btn.classList.add("active");
       const panel = document.getElementById("panel-" + target);
       if (panel) panel.classList.add("active");
+      const search = document.getElementById("artistSearch");
+      search.hidden = target !== "artists";
     });
   });
 
@@ -806,8 +1452,8 @@ APP_JS = """(function () {
 
   document.getElementById("refreshBtn").addEventListener("click", loadStats);
 
+  initMeter();
   loadStats();
-  setInterval(loadStats, 60000);
 })();
 """.encode("utf-8")
 
@@ -844,10 +1490,12 @@ def _build_reader_descriptors(config: Config) -> list[dict[str, str]]:
 
 
 def collect_dashboard_stats(config: Config) -> dict[str, Any]:
-    """Read live statistics from health.json and SQLite using strict PRAGMA query_only."""
+    """Read live statistics, queue state, and scan progress using strict PRAGMA query_only."""
     health = _read_health_file(config.health_file)
     readers_meta = _build_reader_descriptors(config)
     playlist_url = f"https://open.spotify.com/playlist/{config.playlist_id}"
+    now_ts = time.time()
+    interval_sec = config.scan_interval_hours * 3600.0
 
     base_health = {
         "heartbeat_ts": health.get("heartbeat_ts"),
@@ -855,9 +1503,19 @@ def collect_dashboard_stats(config: Config) -> dict[str, Any]:
         "last_scan_ts": health.get("last_scan_ts"),
         "last_success_ts": health.get("last_success_ts"),
         "last_error": health.get("last_error"),
+        "scan_progress": health.get("scan_progress"),
         "blocked_until": 0.0,
         "run_time": config.run_time,
         "market": config.spotify_market or "global",
+    }
+
+    empty_queue = {
+        "artists_total": 0,
+        "artists_due": 0,
+        "artists_fresh": 0,
+        "scan_interval_hours": config.scan_interval_hours,
+        "appears_on_interval_days": config.appears_on_interval_days,
+        "next_up": [],
     }
 
     if not config.state_db.exists():
@@ -870,9 +1528,8 @@ def collect_dashboard_stats(config: Config) -> dict[str, Any]:
                 "added_tracks_total": 0,
                 "playlist_url": playlist_url,
             },
-            "readers": [
-                {**r, "blocked_until": 0.0} for r in readers_meta
-            ],
+            "queue": empty_queue,
+            "readers": [{**r, "blocked_until": 0.0} for r in readers_meta],
             "recent_runs": [],
             "recent_releases": [],
             "recent_tracks": [],
@@ -915,6 +1572,35 @@ def collect_dashboard_stats(config: Config) -> dict[str, Any]:
                 "SELECT COUNT(*) AS cnt FROM artists WHERE is_fully_seeded = 1"
             ).fetchone()["cnt"]
         )
+        due_cutoff = now_ts - interval_sec
+        artists_due = int(
+            conn.execute(
+                "SELECT COUNT(*) AS cnt FROM artists WHERE is_fully_seeded = 0 OR last_scanned_at <= ?",
+                (due_cutoff,),
+            ).fetchone()["cnt"]
+        )
+        artists_fresh = max(0, artists_total - artists_due)
+
+        next_up_rows = conn.execute(
+            """
+            SELECT artist_id, artist_name, is_fully_seeded, last_scanned_at
+            FROM artists
+            ORDER BY is_fully_seeded ASC, last_scanned_at ASC, artist_name COLLATE NOCASE ASC
+            LIMIT 15
+            """
+        ).fetchall()
+        next_up = [
+            {
+                "artist_id": row["artist_id"],
+                "artist_name": row["artist_name"],
+                "is_fully_seeded": bool(row["is_fully_seeded"]),
+                "last_scanned_at": float(row["last_scanned_at"]),
+                "is_due": (not bool(row["is_fully_seeded"]))
+                or (float(row["last_scanned_at"]) <= due_cutoff),
+            }
+            for row in next_up_rows
+        ]
+
         seen_total = int(
             conn.execute("SELECT COUNT(*) AS cnt FROM seen_releases").fetchone()["cnt"]
         )
@@ -922,7 +1608,6 @@ def collect_dashboard_stats(config: Config) -> dict[str, Any]:
             conn.execute("SELECT COUNT(*) AS cnt FROM added_tracks").fetchone()["cnt"]
         )
 
-        # Check optional columns/tables safely for pre-migration DBs
         tables = {
             row["name"]
             for row in conn.execute(
@@ -1029,6 +1714,14 @@ def collect_dashboard_stats(config: Config) -> dict[str, Any]:
                 "seen_releases_total": seen_total,
                 "added_tracks_total": tracks_total,
                 "playlist_url": playlist_url,
+            },
+            "queue": {
+                "artists_total": artists_total,
+                "artists_due": artists_due,
+                "artists_fresh": artists_fresh,
+                "scan_interval_hours": config.scan_interval_hours,
+                "appears_on_interval_days": config.appears_on_interval_days,
+                "next_up": next_up,
             },
             "readers": readers,
             "recent_runs": recent_runs,

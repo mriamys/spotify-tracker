@@ -1378,12 +1378,14 @@ def _update_health(
     now_ts: float,
     last_success_ts: float | None = None,
     last_error: str | None = None,
+    scan_progress: dict[str, Any] | None = None,
 ) -> None:
     payload: dict[str, Any] = {
         "heartbeat_ts": now_ts,
         "last_scan_status": status,
         "last_scan_ts": now_ts,
         "last_error": last_error,
+        "scan_progress": scan_progress,
     }
     if last_success_ts is not None:
         payload["last_success_ts"] = last_success_ts
@@ -1493,6 +1495,15 @@ def run_daily_safe_scan(
             outcome = "AUTH_ERROR"
             return outcome
 
+        scan_progress_state: dict[str, Any] = {
+            "done": 0,
+            "total": 0,
+            "remaining": 0,
+            "current_artist": None,
+            "new_releases": 0,
+            "tracks_added": 0,
+        }
+
         def _running_heartbeat() -> None:
             _update_health(
                 config,
@@ -1500,6 +1511,7 @@ def run_daily_safe_scan(
                 now_ts=now_fn(),
                 last_success_ts=last_success,
                 last_error=None,
+                scan_progress=dict(scan_progress_state),
             )
 
         _running_heartbeat()
@@ -1609,6 +1621,18 @@ def run_daily_safe_scan(
             # Always re-read latest ArtistRecord from SQLite in case of retry
             current_rec = active_store.get_artist(artist_id)
 
+            scan_progress_state.update(
+                {
+                    "done": artists_checked,
+                    "total": len(due_artists),
+                    "remaining": max(0, len(due_artists) - artists_checked),
+                    "current_artist": str(artist.get("name") or artist_id),
+                    "new_releases": new_releases_total,
+                    "tracks_added": tracks_added_total,
+                }
+            )
+            _running_heartbeat()
+
             try:
                 rel_added, trk_added, interrupted = _process_single_artist(
                     sp,
@@ -1632,13 +1656,17 @@ def run_daily_safe_scan(
                 artists_checked += 1
                 consecutive_errors = 0
                 consecutive_artist_429 = 0
-                _update_health(
-                    config,
-                    status="running",
-                    now_ts=now_fn(),
-                    last_success_ts=last_success,
-                    last_error=None,
+                scan_progress_state.update(
+                    {
+                        "done": artists_checked,
+                        "total": len(due_artists),
+                        "remaining": max(0, len(due_artists) - artists_checked),
+                        "current_artist": None,
+                        "new_releases": new_releases_total,
+                        "tracks_added": tracks_added_total,
+                    }
                 )
+                _running_heartbeat()
 
                 # Warn if tracked playlist additions approach Spotify's 10,000-track ceiling
                 if trk_added > 0:
