@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import json
 import logging
 import math
@@ -148,7 +149,7 @@ INDEX_HTML = """<!DOCTYPE html>
   <link rel="preconnect" href="https://fonts.googleapis.com">
   <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
   <link href="https://fonts.googleapis.com/css2?family=JetBrains+Mono:wght@400;500;600;700&family=Space+Grotesk:wght@400;500;600;700&family=Syne:wght@600;700;800&display=swap" rel="stylesheet">
-  <link rel="stylesheet" href="/style.css">
+  <link rel="stylesheet" href="/style.css?v=__ASSET_V__">
 </head>
 <body>
   <div class="grain" aria-hidden="true"></div>
@@ -287,7 +288,7 @@ INDEX_HTML = """<!DOCTYPE html>
       <span class="mono-meta" id="updatedAt">—</span>
     </footer>
   </div>
-  <script src="/app.js" defer></script>
+  <script src="/app.js?v=__ASSET_V__" defer></script>
 </body>
 </html>
 """.encode("utf-8")
@@ -1456,6 +1457,9 @@ APP_JS = """(function () {
   loadStats();
 })();
 """.encode("utf-8")
+
+ASSET_VERSION = hashlib.sha256(STYLE_CSS + APP_JS).hexdigest()[:10]
+INDEX_HTML = INDEX_HTML.replace(b"__ASSET_V__", ASSET_VERSION.encode("ascii"))
 
 
 def _read_health_file(health_file: Path) -> dict[str, Any]:
