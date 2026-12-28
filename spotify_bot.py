@@ -2207,10 +2207,24 @@ def run_daemon(config: Config, shutdown_event: threading.Event) -> int:
         except Exception as exc:
             logger.error("dashboard_start_failed error=%s", exc)
 
+    pending_resume = False
+
+    def _effective_blocked_until() -> float:
+        try:
+            with StateStore(config.state_db) as st:
+                return max(
+                    st.get_float_meta("blocked_until", 0.0),
+                    st.get_float_meta(CatalogReaderPool.meta_key("primary"), 0.0),
+                )
+        except Exception:
+            return 0.0
+
     def _job() -> None:
+        nonlocal pending_resume
         try:
             sp = create_spotify_client(config)
-            run_daily_safe_scan(sp, config, shutdown_event=shutdown_event)
+            outcome = run_daily_safe_scan(sp, config, shutdown_event=shutdown_event)
+            pending_resume = outcome in {"BLOCKED_COOLDOWN", "RATE_LIMITED"}
         except Exception as exc:
             logger.exception("scheduled_job_exception error=%s", exc)
             send_alert(config, "ERROR", "Scheduled Job Crash", str(exc))
@@ -2226,6 +2240,9 @@ def run_daemon(config: Config, shutdown_event: threading.Event) -> int:
         while not shutdown_event.is_set():
             try:
                 scheduler.run_pending()
+                if pending_resume and time.time() >= _effective_blocked_until():
+                    logger.info("cooldown_expired_auto_resuming")
+                    _job()
             except Exception as exc:
                 logger.exception("scheduler_loop_error error=%s", exc)
 
