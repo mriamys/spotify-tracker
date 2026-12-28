@@ -784,12 +784,14 @@ def test_reader_pool_failover_on_quota_exceeded(tmp_path: Path) -> None:
                 label="reader-1 (1631...f2bb)",
                 client=reader_sp,  # type: ignore[arg-type]
                 is_primary=False,
+                has_user_oauth=False,
             ),
             spotify_bot.ReaderSlot(
                 slot_id="primary",
                 label="primary (cid)",
                 client=primary_sp,  # type: ignore[arg-type]
                 is_primary=True,
+                has_user_oauth=True,
             ),
         ]
     )
@@ -841,12 +843,14 @@ def test_secondary_reader_oauth_error_does_not_poison_primary_auth(tmp_path: Pat
                 label="reader-1 (bad)",
                 client=broken_reader,  # type: ignore[arg-type]
                 is_primary=False,
+                has_user_oauth=False,
             ),
             spotify_bot.ReaderSlot(
                 slot_id="primary",
                 label="primary (cid)",
                 client=primary_sp,  # type: ignore[arg-type]
                 is_primary=True,
+                has_user_oauth=True,
             ),
         ]
     )
@@ -937,3 +941,60 @@ def test_dashboard_endpoints_security_and_pwa_assets(tmp_path: Path) -> None:
         server.shutdown()
         server.server_close()
         thread.join(timeout=2.0)
+
+
+def test_dual_oauth_relay_runs_when_primary_is_in_cooldown(tmp_path: Path) -> None:
+    """When primary is blocked by 429, a secondary OAuth slot runs the entire scan & playlist write."""
+    now = 1798480000.0
+    cfg = make_config(tmp_path)
+    with StateStore(cfg.state_db) as store:
+        store.set_meta("initial_scan_done", "true")
+        store.set_meta("reader_blocked_until:primary", str(now + 60000))
+        store.set_meta("blocked_until", str(now + 60000))
+
+    primary_sp = FakeSpotify()
+    relay_sp = FakeSpotify(
+        followed_pages=[
+            {"artists": {"items": [{"id": "a1", "name": "Relay Artist"}], "cursors": {"after": None}}}
+        ],
+        releases_by_artist={
+            ("a1", "single"): [
+                {"id": "rel9", "name": "Relay Single", "album_type": "single", "release_date": "2026-12-28"}
+            ]
+        },
+        tracks_by_album={
+            "rel9": [{"uri": "spotify:track:relay1", "name": "Relay Track", "artists": [{"id": "a1"}]}]
+        },
+    )
+
+    pool = spotify_bot.CatalogReaderPool(
+        [
+            spotify_bot.ReaderSlot(
+                slot_id="reader_1631e480",
+                label="reader-1 (1631...f2bb)",
+                client=relay_sp,  # type: ignore[arg-type]
+                is_primary=False,
+                has_user_oauth=True,
+            ),
+            spotify_bot.ReaderSlot(
+                slot_id="primary",
+                label="primary (cid)",
+                client=primary_sp,  # type: ignore[arg-type]
+                is_primary=True,
+                has_user_oauth=True,
+            ),
+        ]
+    )
+
+    outcome = spotify_bot.run_daily_safe_scan(
+        primary_sp,
+        cfg,
+        reader_pool=pool,
+        now_fn=lambda: now,
+        wait_fn=lambda _: None,
+        alert_fn=lambda *_: None,
+    )
+    assert outcome == "OK"
+    assert len(primary_sp.posted_batches) == 0
+    assert len(relay_sp.posted_batches) == 1
+    assert relay_sp.posted_batches[0][1] == ["spotify:track:relay1"]

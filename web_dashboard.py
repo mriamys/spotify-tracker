@@ -1161,7 +1161,9 @@ APP_JS = """(function () {
       name.textContent = "CH-0" + (idx + 1) + " · " + (r.label || r.slot_id);
       const role = document.createElement("div");
       role.className = "ch-role";
-      role.textContent = r.role === "primary" ? "OAuth + запись плейлиста" : "Каталог (Client Credentials)";
+      role.textContent = (r.role === "primary" || r.role === "oauth_relay")
+        ? "OAuth + запись плейлиста"
+        : "Каталог (Client Credentials)";
       left.appendChild(name);
       left.appendChild(role);
 
@@ -1476,11 +1478,13 @@ def _read_health_file(health_file: Path) -> dict[str, Any]:
 def _build_reader_descriptors(config: Config) -> list[dict[str, str]]:
     descriptors: list[dict[str, str]] = []
     for idx, (cid, _csec) in enumerate(config.reader_apps, start=1):
+        slot_id = f"reader_{cid[:8]}"
+        has_oauth = (config.data_dir / f".cache_{slot_id}").exists()
         descriptors.append(
             {
-                "slot_id": f"reader_{cid[:8]}",
+                "slot_id": slot_id,
                 "label": f"reader-{idx} ({_mask_client_id(cid)})",
-                "role": "reader",
+                "role": "oauth_relay" if has_oauth else "reader",
             }
         )
     descriptors.append(
@@ -1555,11 +1559,6 @@ def collect_dashboard_stats(config: Config) -> dict[str, Any]:
             except ValueError:
                 return 0.0
 
-        base_health["blocked_until"] = max(
-            _meta_float("blocked_until"),
-            _meta_float("reader_blocked_until:primary"),
-        )
-
         readers = [
             {
                 **r,
@@ -1567,6 +1566,16 @@ def collect_dashboard_stats(config: Config) -> dict[str, Any]:
             }
             for r in readers_meta
         ]
+        oauth_readers = [r for r in readers if r["role"] in {"primary", "oauth_relay"}]
+        if oauth_readers and any(now_ts >= r["blocked_until"] for r in oauth_readers):
+            base_health["blocked_until"] = 0.0
+        elif oauth_readers:
+            base_health["blocked_until"] = min(r["blocked_until"] for r in oauth_readers)
+        else:
+            base_health["blocked_until"] = max(
+                _meta_float("blocked_until"),
+                _meta_float("reader_blocked_until:primary"),
+            )
 
         artists_total = int(
             conn.execute("SELECT COUNT(*) AS cnt FROM artists").fetchone()["cnt"]

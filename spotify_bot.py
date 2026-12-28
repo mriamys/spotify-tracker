@@ -596,23 +596,50 @@ def create_reader_client(client_id: str, client_secret: str) -> spotipy.Spotify:
     )
 
 
+def reader_oauth_cache_path(config: Config, slot_id: str) -> Path:
+    return config.data_dir / f".cache_{slot_id}"
+
+
+def create_reader_oauth_client(
+    client_id: str, client_secret: str, redirect_uri: str, cache_path: Path
+) -> spotipy.Spotify:
+    """Create a full OAuth Spotipy client for an allowlisted secondary developer app."""
+    cache_path.parent.mkdir(parents=True, exist_ok=True)
+    auth_manager = SpotifyOAuth(
+        client_id=client_id,
+        client_secret=client_secret,
+        redirect_uri=redirect_uri,
+        scope=SCOPE,
+        open_browser=False,
+        cache_handler=spotipy.cache_handler.CacheFileHandler(cache_path=str(cache_path)),
+    )
+    return spotipy.Spotify(
+        auth_manager=auth_manager,
+        requests_session=_create_raw_session(),
+        retries=0,
+        status_retries=0,
+        requests_timeout=30,
+    )
+
+
 @dataclass
 class ReaderSlot:
     slot_id: str
     label: str
     client: spotipy.Spotify
     is_primary: bool
+    has_user_oauth: bool = False
     disabled_reason: str | None = None
 
 
 class CatalogReaderPool:
     """
-    Manages one or more Spotify clients for public catalog reads (`artist_albums`,
-    `album_tracks`), persisting per-slot rate-limit cooldowns in SQLite metadata.
+    Manages one or more Spotify clients with per-slot rate-limit cooldowns in SQLite metadata.
 
-    Client Credentials readers are prioritized ahead of the primary OAuth client to
-    preserve the primary account's quota for user-scoped endpoints (`me/following`,
-    `playlists/{id}/items`).
+    - Any secondary app with a cached OAuth token (`.cache_<slot_id>`) gets `has_user_oauth=True`
+      and can execute BOTH catalog reads and user-scoped endpoints (`me/following`,
+      `playlists/{id}/items`), enabling full 2-way relay failover when any account hits 429.
+    - Secondary apps without an OAuth cache fall back to Client Credentials (public catalog reads).
     """
 
     def __init__(self, slots: list[ReaderSlot]) -> None:
@@ -625,12 +652,23 @@ class CatalogReaderPool:
     ) -> CatalogReaderPool:
         slots: list[ReaderSlot] = []
         for idx, (cid, csec) in enumerate(config.reader_apps, start=1):
+            slot_id = f"reader_{cid[:8]}"
+            oauth_cache = reader_oauth_cache_path(config, slot_id)
+            if oauth_cache.exists():
+                client = create_reader_oauth_client(
+                    cid, csec, config.redirect_uri, oauth_cache
+                )
+                has_oauth = True
+            else:
+                client = create_reader_client(cid, csec)
+                has_oauth = False
             slots.append(
                 ReaderSlot(
-                    slot_id=f"reader_{cid[:8]}",
+                    slot_id=slot_id,
                     label=f"reader-{idx} ({_mask_client_id(cid)})",
-                    client=create_reader_client(cid, csec),
+                    client=client,
                     is_primary=False,
+                    has_user_oauth=has_oauth,
                 )
             )
         slots.append(
@@ -639,6 +677,7 @@ class CatalogReaderPool:
                 label=f"primary ({_mask_client_id(config.client_id)})",
                 client=primary_sp,
                 is_primary=True,
+                has_user_oauth=True,
             )
         )
         return cls(slots)
@@ -676,29 +715,46 @@ class CatalogReaderPool:
                 logger.warning("reader_disabled slot=%s reason=%s", slot.label, reason)
                 return
 
-    def get_active_slot(self, store: StateStore, now_ts: float) -> ReaderSlot:
+    def get_active_slot(
+        self, store: StateStore, now_ts: float, *, require_oauth: bool = False
+    ) -> ReaderSlot:
         cooldowns: list[float] = []
         for slot in self.slots:
             if slot.disabled_reason is not None:
+                continue
+            if require_oauth and not slot.has_user_oauth:
                 continue
             blocked_until = self.get_blocked_until(store, slot.slot_id)
             if now_ts >= blocked_until:
                 return slot
             cooldowns.append(blocked_until)
 
+        kind = "OAuth" if require_oauth else "catalog"
         if cooldowns:
             raise AllReadersUnavailableError(
                 earliest_unblock_ts=min(cooldowns),
-                reason="All catalog readers are currently in rate-limit cooldown",
+                reason=f"All {kind} readers are currently in rate-limit cooldown",
             )
         raise AllReadersUnavailableError(
             earliest_unblock_ts=None,
-            reason="All catalog readers are disabled due to auth/403 errors",
+            reason=f"All {kind} readers are disabled due to auth/403 errors",
         )
+
+    def earliest_oauth_unblock_ts(self, store: StateStore, now_ts: float) -> float:
+        """Return 0.0 if any OAuth-capable slot is currently free, else earliest unblock ts."""
+        cooldowns: list[float] = []
+        for slot in self.slots:
+            if slot.disabled_reason is not None or not slot.has_user_oauth:
+                continue
+            blocked_until = self.get_blocked_until(store, slot.slot_id)
+            if now_ts >= blocked_until:
+                return 0.0
+            cooldowns.append(blocked_until)
+        return min(cooldowns) if cooldowns else store.get_float_meta("blocked_until", 0.0)
 
     def effective_market(self, slot: ReaderSlot, configured_market: str | None) -> str | None:
         if (
-            not slot.is_primary
+            not slot.has_user_oauth
             and configured_market
             and configured_market.strip().lower() == "from_token"
         ):
@@ -718,10 +774,22 @@ class CatalogReaderPool:
         configured_market: str | None,
         fn: Callable[[spotipy.Spotify, str | None], Any],
     ) -> Any:
-        slot = self.get_active_slot(store, now_ts)
+        slot = self.get_active_slot(store, now_ts, require_oauth=False)
         market = self.effective_market(slot, configured_market)
         try:
             return fn(slot.client, market)
+        except Exception as exc:
+            raise ReaderCallError(slot.slot_id, slot.label, slot.is_primary, exc) from exc
+
+    def call_user(
+        self,
+        store: StateStore,
+        now_ts: float,
+        fn: Callable[[spotipy.Spotify], Any],
+    ) -> Any:
+        slot = self.get_active_slot(store, now_ts, require_oauth=True)
+        try:
+            return fn(slot.client)
         except Exception as exc:
             raise ReaderCallError(slot.slot_id, slot.label, slot.is_primary, exc) from exc
 
@@ -1061,6 +1129,11 @@ def _process_single_artist(
             return reader_pool.call_read(store, now_fn(), config.spotify_market, fn)
         return fn(sp, config.spotify_market)
 
+    def _run_user_write(fn: Callable[[spotipy.Spotify], Any]) -> Any:
+        if reader_pool is not None:
+            return reader_pool.call_user(store, now_fn(), fn)
+        return fn(sp)
+
     is_unseeded = existing is None or not existing.is_fully_seeded
     policy = config.new_artist_policy
 
@@ -1178,18 +1251,20 @@ def _process_single_artist(
                     if isinstance(t, dict) and t.get("uri")
                 }
                 if uris:
-                    added = add_tracks_to_playlist(
-                        sp,
-                        config.playlist_id,
-                        [uris[0]],
-                        store=store,
-                        release_id=rel_id,
-                        artist_id=artist_id,
-                        now_fn=now_fn,
-                        request_delay=config.request_delay,
-                        shutdown_event=shutdown_event,
-                        wait_fn=wait_fn,
-                        track_names=track_names,
+                    added = _run_user_write(
+                        lambda user_sp, _u=uris[0], _rid=rel_id, _tn=track_names: add_tracks_to_playlist(
+                            user_sp,
+                            config.playlist_id,
+                            [_u],
+                            store=store,
+                            release_id=_rid,
+                            artist_id=artist_id,
+                            now_fn=now_fn,
+                            request_delay=config.request_delay,
+                            shutdown_event=shutdown_event,
+                            wait_fn=wait_fn,
+                            track_names=_tn,
+                        )
                     )
                     if shutdown_event and shutdown_event.is_set():
                         return new_releases_added, tracks_added, True
@@ -1318,18 +1393,20 @@ def _process_single_artist(
                 )
                 continue
 
-            added = add_tracks_to_playlist(
-                sp,
-                config.playlist_id,
-                uris,
-                store=store,
-                release_id=rel_id,
-                artist_id=artist_id,
-                now_fn=now_fn,
-                request_delay=config.request_delay,
-                shutdown_event=shutdown_event,
-                wait_fn=wait_fn,
-                track_names=track_names,
+            added = _run_user_write(
+                lambda user_sp, _u=uris, _rid=rel_id, _tn=track_names: add_tracks_to_playlist(
+                    user_sp,
+                    config.playlist_id,
+                    _u,
+                    store=store,
+                    release_id=_rid,
+                    artist_id=artist_id,
+                    now_fn=now_fn,
+                    request_delay=config.request_delay,
+                    shutdown_event=shutdown_event,
+                    wait_fn=wait_fn,
+                    track_names=_tn,
+                )
             )
             if shutdown_event and shutdown_event.is_set():
                 return new_releases_added, tracks_added, True
@@ -1460,10 +1537,14 @@ def run_daily_safe_scan(
         # One-time migration from legacy bot_state.json if present
         active_store.migrate_from_json(config.legacy_state_json)
 
-        blocked_until = max(
-            active_store.get_float_meta("blocked_until", 0.0),
-            active_pool.get_blocked_until(active_store, "primary"),
-        )
+        oauth_slots = [s for s in active_pool.slots if s.has_user_oauth]
+        if len(oauth_slots) > 1:
+            blocked_until = active_pool.earliest_oauth_unblock_ts(active_store, scan_started_at)
+        else:
+            blocked_until = max(
+                active_store.get_float_meta("blocked_until", 0.0),
+                active_pool.get_blocked_until(active_store, "primary"),
+            )
         if scan_started_at < blocked_until:
             remaining_sec = int(blocked_until - scan_started_at)
             logger.info("scan_skipped_rate_limit_cooldown remaining_sec=%d", remaining_sec)
@@ -1477,24 +1558,7 @@ def run_daily_safe_scan(
             outcome = "BLOCKED_COOLDOWN"
             return outcome
 
-        # Validate/refresh OAuth token before starting
-        try:
-            ensure_authenticated(sp, config)
-        except AuthError as exc:
-            logger.error("auth_failed error=%s", exc)
-            _maybe_send_auth_alert(
-                active_store, config, str(exc), now_ts=now_fn(), alert_fn=alert_fn
-            )
-            _update_health(
-                config,
-                status="auth_error",
-                now_ts=now_fn(),
-                last_success_ts=last_success,
-                last_error=str(exc),
-            )
-            outcome = "AUTH_ERROR"
-            return outcome
-
+        # Pick an active OAuth slot for fetching followed artists (with failover across OAuth slots)
         scan_progress_state: dict[str, Any] = {
             "done": 0,
             "total": 0,
@@ -1516,43 +1580,76 @@ def run_daily_safe_scan(
 
         _running_heartbeat()
 
-        # Fetch followed artists with 429 retry
-        artists, rl_action, retry_after = get_followed_artists(
-            sp,
-            config=config,
-            shutdown_event=shutdown_event,
-            wait_fn=wait_fn,
-            heartbeat_fn=_running_heartbeat,
-            now_fn=now_fn,
-        )
-        if rl_action == RateLimitAction.SHUTDOWN:
-            outcome = "SHUTDOWN"
-            return outcome
-        if rl_action in {RateLimitAction.STOP, RateLimitAction.RETRY}:
-            cooldown_until = active_pool.mark_blocked(
-                active_store,
-                "primary",
-                retry_after_sec=retry_after,
-                reason="followed_artists_429",
-                now_ts=now_fn(),
+        artists: list[dict[str, Any]] = []
+        while True:
+            try:
+                oauth_slot = active_pool.get_active_slot(
+                    active_store, now_fn(), require_oauth=True
+                )
+            except AllReadersUnavailableError as exc:
+                now_ts_err = now_fn()
+                if exc.earliest_unblock_ts is not None:
+                    rem = max(int(exc.earliest_unblock_ts - now_ts_err), 60)
+                    active_store.set_meta("blocked_until", str(exc.earliest_unblock_ts))
+                    alert_fn(
+                        config,
+                        "WARNING",
+                        "Rate Limit During Followed Artists Fetch",
+                        f"All OAuth accounts rate-limited; deferring for {rem}s.",
+                    )
+                    _update_health(
+                        config,
+                        status="rate_limited",
+                        now_ts=now_ts_err,
+                        last_success_ts=last_success,
+                        last_error=f"429 during followed_artists ({rem}s)",
+                    )
+                    outcome = "RATE_LIMITED"
+                    return outcome
+                outcome = "AUTH_ERROR"
+                return outcome
+
+            try:
+                ensure_authenticated(oauth_slot.client, config)
+            except AuthError as exc:
+                if not oauth_slot.is_primary:
+                    active_pool.disable_slot(oauth_slot.slot_id, f"oauth_error: {exc}")
+                    continue
+                logger.error("auth_failed error=%s", exc)
+                _maybe_send_auth_alert(
+                    active_store, config, str(exc), now_ts=now_fn(), alert_fn=alert_fn
+                )
+                _update_health(
+                    config,
+                    status="auth_error",
+                    now_ts=now_fn(),
+                    last_success_ts=last_success,
+                    last_error=str(exc),
+                )
+                outcome = "AUTH_ERROR"
+                return outcome
+
+            artists, rl_action, retry_after = get_followed_artists(
+                oauth_slot.client,
+                config=config,
+                shutdown_event=shutdown_event,
+                wait_fn=wait_fn,
+                heartbeat_fn=_running_heartbeat,
+                now_fn=now_fn,
             )
-            existing_global = active_store.get_float_meta("blocked_until", 0.0)
-            active_store.set_meta("blocked_until", str(max(existing_global, cooldown_until)))
-            alert_fn(
-                config,
-                "WARNING",
-                "Rate Limit During Followed Artists Fetch",
-                f"Spotify 429 blocked artist list fetch; deferring for {retry_after}s.",
-            )
-            _update_health(
-                config,
-                status="rate_limited",
-                now_ts=now_fn(),
-                last_success_ts=last_success,
-                last_error=f"429 during followed_artists ({retry_after}s)",
-            )
-            outcome = "RATE_LIMITED"
-            return outcome
+            if rl_action == RateLimitAction.SHUTDOWN:
+                outcome = "SHUTDOWN"
+                return outcome
+            if rl_action in {RateLimitAction.STOP, RateLimitAction.RETRY}:
+                active_pool.mark_blocked(
+                    active_store,
+                    oauth_slot.slot_id,
+                    retry_after_sec=retry_after,
+                    reason="followed_artists_429",
+                    now_ts=now_fn(),
+                )
+                continue
+            break
 
         artists_total = len(artists)
         active_store.sync_artist_names(
@@ -1847,11 +1944,6 @@ def run_daily_safe_scan(
                         reason=reason_tag,
                         now_ts=now_fn(),
                     )
-                    if r_err.is_primary:
-                        existing_global = active_store.get_float_meta("blocked_until", 0.0)
-                        active_store.set_meta(
-                            "blocked_until", str(max(existing_global, cooldown_until))
-                        )
                     # Check if another reader is available to continue seamlessly
                     try:
                         next_slot = active_pool.get_active_slot(active_store, now_fn())
@@ -1865,10 +1957,7 @@ def run_daily_safe_scan(
                         continue
                     except AllReadersUnavailableError as unavail:
                         effective_until = unavail.earliest_unblock_ts or cooldown_until
-                        existing_global = active_store.get_float_meta("blocked_until", 0.0)
-                        active_store.set_meta(
-                            "blocked_until", str(max(existing_global, effective_until))
-                        )
+                        active_store.set_meta("blocked_until", str(effective_until))
                         alert_fn(
                             config,
                             "WARNING",
@@ -2212,10 +2301,18 @@ def run_daemon(config: Config, shutdown_event: threading.Event) -> int:
     def _effective_blocked_until() -> float:
         try:
             with StateStore(config.state_db) as st:
-                return max(
-                    st.get_float_meta("blocked_until", 0.0),
-                    st.get_float_meta(CatalogReaderPool.meta_key("primary"), 0.0),
-                )
+                oauth_slot_ids = ["primary"] + [
+                    f"reader_{cid[:8]}"
+                    for cid, _ in config.reader_apps
+                    if reader_oauth_cache_path(config, f"reader_{cid[:8]}").exists()
+                ]
+                cooldowns = [
+                    st.get_float_meta(CatalogReaderPool.meta_key(sid), 0.0)
+                    for sid in oauth_slot_ids
+                ]
+                if len(oauth_slot_ids) > 1:
+                    return min(cooldowns)
+                return max(st.get_float_meta("blocked_until", 0.0), cooldowns[0])
         except Exception:
             return 0.0
 
